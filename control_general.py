@@ -1097,7 +1097,7 @@ def cargar_configuracion_general():
         "escaner_modo": "Automático (sin ventanas)", "escaner_carpeta": "",
         "cuentas_bancarias": [],
         "orden_operativos": ["clientes", "cotizaciones", "planos", "pautas", "ordenes_cliente", "cronograma", "ordenes", "proveedores", "inventario", "locaciones"],
-        "orden_finanzas": ["ventas", "compras", "bancos", "libro_diario", "libro_mayor", "impuestos", "dashboard"],
+        "orden_finanzas": ["ventas", "compras", "bancos", "cuentas", "libro_diario", "libro_mayor", "impuestos", "dashboard"],
         "orden_ajustes": ["configuracion", "usuarios", "bitacora"]
     }
     
@@ -1560,6 +1560,9 @@ class ControlGeneralEventos:
             "bitacora": self._crear_modulo_bitacora,
             "solicitud_proveedor": self._crear_modulo_solicitud_proveedor,
         }
+        # 📋 Cuentas por Cobrar / Pagar (módulo nuevo de consulta)
+        self.modulos_sistema.setdefault("cuentas", "📋 Cuentas por Cobrar / Pagar")
+        self.funciones_modulos.setdefault("cuentas", self._crear_modulo_cuentas)
         # 🪟 Ventanas de módulos abiertas: {clave_modulo: ventana}
         self.ventanas_modulos = {}
         # 🪟 Instancia de cada módulo abierto: sirve para ACTUALIZAR sus datos
@@ -1777,7 +1780,7 @@ class ControlGeneralEventos:
         c_hover = config.get("color_menu_hover", "#163b65")
         c_texto = config.get("color_menu_texto", "white")
         fondo_seguro = c_fondo if str(c_fondo).startswith("#") else "#1a252c"
-        default_fin = ["ventas", "compras", "bancos", "libro_diario", "libro_mayor", "impuestos", "dashboard"]
+        default_fin = ["ventas", "compras", "bancos", "cuentas", "libro_diario", "libro_mayor", "impuestos", "dashboard"]
         orden_ops = config.get("orden_operativos", ["clientes", "cotizaciones", "planos", "pautas", "ordenes_cliente", "cronograma", "ordenes", "proveedores", "inventario", "locaciones"])
         orden_fin = config.get("orden_finanzas", list(default_fin))
         orden_aju = config.get("orden_ajustes", ["configuracion", "usuarios", "bitacora"])
@@ -1790,6 +1793,8 @@ class ControlGeneralEventos:
                 grupo = orden_fin if k in default_fin else orden_ops
                 if k == "bancos" and "compras" in grupo:
                     grupo.insert(grupo.index("compras") + 1, k)
+                elif k == "cuentas" and "bancos" in grupo:
+                    grupo.insert(grupo.index("bancos") + 1, k)
                 else:
                     grupo.append(k)
         self.root.deiconify()
@@ -2860,6 +2865,19 @@ class ControlGeneralEventos:
             messagebox.showerror("Error", f"Fallo al abrir el módulo de Bancos:\n{e}")
         return locals().get("app")          # 🪟 instancia del módulo (None si falló)
 
+    def _crear_modulo_cuentas(self, contenedor):
+        """📋 Cuentas por cobrar / pagar (consulta y exportación)."""
+        try:
+            import modulo_cuentas
+            importlib.reload(modulo_cuentas)
+            app = modulo_cuentas.ModuloCuentasApp(contenedor, self.usuario_activo)
+            app.usuario_activo = self.usuario_activo
+            registrar_auditoria(self.usuario_activo, "Cuentas",
+                                "Abrió el módulo de Cuentas por Cobrar / Pagar")
+        except Exception as e:
+            messagebox.showerror("Error", f"Fallo al abrir Cuentas por Cobrar / Pagar:\n{e}")
+        return locals().get("app")
+
     def _crear_modulo_ordenes(self, contenedor):
         try:
             import ordenes_compra
@@ -3019,13 +3037,15 @@ class ControlGeneralEventos:
             config_actual.get("orden_finanzas", []) +
             config_actual.get("orden_ajustes", [])
         )
-        default_fin_cfg = ["ventas", "compras", "bancos", "libro_diario", "libro_mayor", "impuestos", "dashboard"]
+        default_fin_cfg = ["ventas", "compras", "bancos", "cuentas", "libro_diario", "libro_mayor", "impuestos", "dashboard"]
         for k in self.modulos_sistema:
             if k not in todas_guardadas:
                 grupo = "orden_finanzas" if k in default_fin_cfg else "orden_operativos"
                 lista_grupo = config_actual.setdefault(grupo, [])
                 if k == "bancos" and "compras" in lista_grupo:
                     lista_grupo.insert(lista_grupo.index("compras") + 1, k)
+                elif k == "cuentas" and "bancos" in lista_grupo:
+                    lista_grupo.insert(lista_grupo.index("bancos") + 1, k)
                 else:
                     lista_grupo.append(k)
         f_header = ctk.CTkFrame(v_conf, fg_color="transparent")
@@ -4423,7 +4443,7 @@ class ControlGeneralEventos:
             return lb
             
         default_ops = ["clientes", "cotizaciones", "pautas", "ordenes_cliente", "cronograma", "ordenes", "proveedores", "inventario", "locaciones"]
-        default_fin = ["ventas", "compras", "bancos", "libro_diario", "libro_mayor", "impuestos", "dashboard"]
+        default_fin = ["ventas", "compras", "bancos", "cuentas", "libro_diario", "libro_mayor", "impuestos", "dashboard"]
         default_aju = ["configuracion", "usuarios", "bitacora"]
         lb_ops = crear_columna_orden(f_listas, "Módulos Operativos", config_actual.get("orden_operativos", default_ops))
         lb_fin = crear_columna_orden(f_listas, "Finanzas y Reportes", config_actual.get("orden_finanzas", default_fin))

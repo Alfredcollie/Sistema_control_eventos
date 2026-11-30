@@ -246,6 +246,12 @@ def resolver_ruta_archivo(ruta_guardada, ruta_base=""):
         candidatas.append(os.path.join(base, nombre))
         for conocida in SUBCARPETAS_CONOCIDAS:
             candidatas.append(os.path.join(base, conocida, nombre))
+
+    # 🍎➡️🪟 Archivos que en la Mac estaban en Descargas: buscarlos también en
+    #    las Descargas de ESTE equipo (por si se copiaron/sincronizaron aquí).
+    if nombre and ("downloads" in texto.lower() or "descargas" in texto.lower()):
+        for carpeta in ("Downloads", "Descargas"):
+            candidatas.append(os.path.join(os.path.expanduser("~"), carpeta, nombre))
     if nombre:
         candidatas.append(os.path.join(str(BASE_DIR), nombre))
 

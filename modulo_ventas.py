@@ -535,6 +535,46 @@ def obtener_ruta_base_drive():
     os.makedirs(caja_fuerte, exist_ok=True)
     return caja_fuerte
 
+
+def guardar_soporte_en_drive(ruta_origen, subcarpeta="comprobantes_ingresos", nombre=None):
+    """Copia el soporte a la carpeta sincronizada configurada en Configuración
+    General (ruta_drive) y devuelve la ruta RELATIVA que se guarda en la base."""
+    origen = str(ruta_origen or "").strip()
+    if not origen or not os.path.isfile(origen):
+        return origen
+    try:
+        from app_paths import ruta_para_guardar as _ruta_para_guardar
+    except Exception:
+        _ruta_para_guardar = lambda r: r
+    base = obtener_ruta_base_drive()
+    if not base:
+        return _ruta_para_guardar(origen)
+    try:
+        base_abs = os.path.abspath(base)
+        origen_abs = os.path.abspath(origen)
+        if os.path.commonpath([origen_abs, base_abs]) == base_abs:
+            return os.path.relpath(origen_abs, base_abs).replace(os.sep, "/")
+    except Exception:
+        base_abs = os.path.abspath(base)
+    destino_dir = os.path.join(base, subcarpeta)
+    try:
+        os.makedirs(destino_dir, exist_ok=True)
+    except Exception:
+        return _ruta_para_guardar(origen)
+    nombre = nombre or os.path.basename(origen)
+    destino = os.path.join(destino_dir, nombre)
+    raiz, ext = os.path.splitext(destino)
+    n = 1
+    while os.path.exists(destino) and os.path.abspath(destino) != os.path.abspath(origen):
+        n += 1
+        destino = "%s_%d%s" % (raiz, n, ext)
+    try:
+        if os.path.abspath(destino) != os.path.abspath(origen):
+            shutil.copy2(origen, destino)
+    except Exception:
+        return _ruta_para_guardar(origen)
+    return os.path.relpath(destino, base_abs).replace(os.sep, "/")
+
 def aplicar_estilo_treeview():
     style = ttk.Style()
     style.theme_use("clam")
@@ -2947,18 +2987,38 @@ class FacturasEmitidasTab:
         return ""
 
     def _abrir_comprobantes_venta(self, comprobantes):
-        """Abre todos los comprobantes de pago disponibles de la factura."""
-        abiertos = 0
+        """Abre los comprobantes de pago disponibles y avisa de los que no están."""
+        encontrados, faltantes = [], []
         for ruta in (comprobantes or []):
             resuelta = self._primera_ruta_venta([ruta])
-            if not resuelta:
-                continue
+            if resuelta:
+                encontrados.append(resuelta)
+            else:
+                faltantes.append(str(ruta or ""))
+        abiertos = 0
+        for ruta in encontrados:
             try:
-                abrir_documento(resuelta)
+                abrir_documento(ruta)
                 abiertos += 1
             except Exception:
                 pass
-        if not abiertos:
+        if faltantes:
+            detalle = chr(10).join("• " + r for r in faltantes[:8])
+            if len(faltantes) > 8:
+                detalle += chr(10) + "… y %d más" % (len(faltantes) - 8)
+            cabecera = ("Se abrieron %d de %d comprobante(s)." % (abiertos, len(comprobantes))
+                        if abiertos else
+                        "Hay %d comprobante(s) registrado(s), pero ninguno está en este equipo."
+                        % len(comprobantes))
+            messagebox.showwarning(
+                "Comprobantes de pago",
+                cabecera + chr(10) + chr(10)
+                + "Estos no se encontraron:" + chr(10) + detalle + chr(10) + chr(10)
+                + "Puede que se hayan guardado en otra computadora (por ejemplo, la Mac) "
+                  "o en una carpeta que no se sincroniza. Cópielos a la carpeta sincronizada "
+                  "del programa o ábralos desde el equipo donde están.",
+                parent=getattr(self, "main_root", None))
+        elif not abiertos:
             messagebox.showwarning(
                 "Comprobante de pago",
                 "Los comprobantes están registrados pero los archivos no se encuentran en este equipo."
@@ -3112,9 +3172,9 @@ class FacturasEmitidasTab:
                              command=lambda e=enlace: webbrowser.open(e))
         else:
             menu.add_command(label="📄 Ver factura  —  no tiene archivo", state="disabled")
-        if ruta_comp:
-            menu.add_command(label="🧾 Ver comprobante de pago",
-                             command=lambda c=comprobantes: self._abrir_comprobantes_venta(c))
+        if comprobantes:
+            menu.add_command(label="🧾 Ver comprobante(s) de pago (%d)" % len(comprobantes),
+                             command=lambda c=list(comprobantes): self._abrir_comprobantes_venta(c))
         else:
             menu.add_command(label="🧾 Ver comprobante de pago  —  no tiene archivo", state="disabled")
         if oc_numero and oc_ruta:
@@ -4671,10 +4731,7 @@ class CuentasPorCobrarTab:
                     % formatear_moneda(_total_pendiente), parent=v)
             ruta_bd = ""
             if estado_comp["ruta"]:
-                try:
-                    ruta_bd = ruta_para_guardar(estado_comp["ruta"]) or estado_comp["ruta"]
-                except Exception:
-                    ruta_bd = estado_comp["ruta"]
+                ruta_bd = guardar_soporte_en_drive(estado_comp["ruta"])
             ruta_imp_bd = ""
             if estado_imp["ruta"]:
                 try:
@@ -5379,10 +5436,7 @@ class CuentasPorCobrarTab:
             oper_val = ent_oper.get().strip()
             ruta_bd = ""
             if estado_comp["ruta"]:
-                try:
-                    ruta_bd = ruta_para_guardar(estado_comp["ruta"]) or estado_comp["ruta"]
-                except Exception:
-                    ruta_bd = estado_comp["ruta"]
+                ruta_bd = guardar_soporte_en_drive(estado_comp["ruta"])
             try:
                 conn = conectar_db()
                 if not conn:
@@ -5390,10 +5444,8 @@ class CuentasPorCobrarTab:
                 cursor = conn.cursor()
                 ruta_imp_bd = ""
                 if estado_imp["ruta"]:
-                    try:
-                        ruta_imp_bd = ruta_para_guardar(estado_imp["ruta"]) or estado_imp["ruta"]
-                    except Exception:
-                        ruta_imp_bd = estado_imp["ruta"]
+                    ruta_imp_bd = guardar_soporte_en_drive(
+                        estado_imp["ruta"], "comprobantes_impuestos")
                 try:
                     _asegurar_columnas_impuestos(conn)
                     cursor.execute("""
@@ -5472,8 +5524,20 @@ class CuentasPorCobrarTab:
             cursor.execute("SELECT archivo_ruta FROM pagos_clientes WHERE id_factura = %s AND archivo_ruta != ''", (id_factura,))
             rutas = cursor.fetchall(); liberar_conexion(conn)
             if rutas:
+                from app_paths import resolver_ruta_archivo
+                abiertos = 0
                 for r in rutas:
-                    if os.path.exists(r[0]): abrir_documento(r[0])
+                    # 🔎 Resuelve rutas guardadas por otro equipo/sistema (Mac/Windows)
+                    ruta_norm = resolver_ruta_archivo(r[0]) or ""
+                    if ruta_norm and os.path.exists(ruta_norm):
+                        abrir_documento(ruta_norm)
+                        abiertos += 1
+                if not abiertos:
+                    messagebox.showwarning(
+                        "Aviso",
+                        "Los soportes están registrados en la base, pero los archivos no se "
+                        "encuentran en este equipo.\n\nPuede verlos desde el equipo donde están "
+                        "guardados o restaurarlos con «Cambiar Soporte».")
             else: messagebox.showinfo("Aviso", "No hay soportes cargados.")
         except Exception: pass
 
@@ -5502,7 +5566,9 @@ class CuentasPorCobrarTab:
                 if not conn: return
                 cursor = conn.cursor()
                 cursor.execute("SELECT id, monto_pagado, fecha_pago, COALESCE(cuenta_destino, ''), archivo_ruta FROM pagos_clientes WHERE id_factura = %s", (id_factura,))
-                for a in cursor.fetchall(): sub_tabla.insert("", tk.END, values=(a[0], formatear_moneda(a[1]), a[2] if a[2] else "Sin fecha", a[3] if a[3] else "(No especificada)", "✅ Sí" if (a[4] and os.path.exists(a[4])) else "❌ No"))
+                for a in cursor.fetchall():
+                    _ruta_pago = str(a[4] or "").strip()
+                    sub_tabla.insert("", tk.END, values=(a[0], formatear_moneda(a[1]), a[2] if a[2] else "Sin fecha", a[3] if a[3] else "(No especificada)", "✅ Sí" if _ruta_pago else "❌ No"))
                 liberar_conexion(conn)
             except Exception: pass
         refrescar_subtabla()

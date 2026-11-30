@@ -924,6 +924,10 @@ def _es_duplicado_manual_claro(asiento, linea, principal=None, comision=0.0):
     """
     if str((asiento or {}).get("origen", "")) != "manual":
         return False
+    # 🚫 Manual contra manual: no se considera duplicado. Los asientos manuales
+    #    agregados desde el estado de cuenta son movimientos propios del usuario.
+    if principal is not None and str(principal.get("origen", "")) == "manual":
+        return False
     if (_norm_texto(asiento.get("descripcion"))
             == _norm_texto((linea or {}).get("descripcion"))):
         return True
@@ -3111,22 +3115,32 @@ class ModuloBancoApp:
             movs_todos = [m for m in movs_todos
                           if not (clave_fecha(m["fecha"]) and clave_fecha(m["fecha"]) < fecha_inicio)]
 
-        # 📅 El saldo grande es SIEMPRE el de hoy: inicial + todo lo movido
-        #    desde la fecha de inicio hasta el día presente. El mes elegido solo
-        #    filtra los importes de ingresos/egresos que se muestran.
+        # 📅 Si hay un mes elegido, el saldo es el CIERRE de ese mes
+        #    (inicial + todo lo movido hasta el último día del mes).
+        #    Sin mes, se muestra el saldo de hoy.
         hoy_iso = datetime.now().strftime("%Y-%m-%d")
         movs_todos = [m for m in movs_todos
                       if not clave_fecha(m["fecha"]) or clave_fecha(m["fecha"]) <= hoy_iso]
-        antes_del_inicio = bool(fecha_inicio and hoy_iso < fecha_inicio)
+        limite_mes = ""
+        if mes:
+            try:
+                _anio, _m = [int(x) for x in str(mes).split("-")[:2]]
+                limite_mes = "%04d-%02d-%02d" % (_anio, _m, calendar.monthrange(_anio, _m)[1])
+            except Exception:
+                limite_mes = ""
+        fecha_corte = limite_mes or hoy_iso
+        antes_del_inicio = bool(fecha_inicio and fecha_corte < fecha_inicio)
         if antes_del_inicio:
             movs, acumulados, saldo_inicial = [], [], 0.0
         else:
             validos = [(m, clave_fecha(m["fecha"])) for m in movs_todos]
             if mes:
                 movs = [m for m, f in validos if f[:7] == mes]
+                acumulados = ([m for m, f in validos if f <= limite_mes]
+                              if limite_mes else list(movs_todos))
             else:
                 movs = list(movs_todos)
-            acumulados = movs_todos
+                acumulados = movs_todos
 
         ingresos = sum(m["monto"] for m in movs if m["monto"] > 0)
         egresos = sum(-m["monto"] for m in movs if m["monto"] < 0)
@@ -3137,9 +3151,8 @@ class ModuloBancoApp:
         if antes_del_inicio:
             banco_info = {"saldo": None, "fecha": "", "periodo": ""}
         else:
-            # Comparación con el ÚLTIMO estado de cuenta cargado (no con el mes
-            # elegido): el saldo del sistema es el de hoy.
-            banco_info = self._saldo_segun_banco(banco, None, ignorados=_ignorados)
+            # Comparación con el saldo del banco AL CIERRE DEL MISMO MES.
+            banco_info = self._saldo_segun_banco(banco, mes or None, ignorados=_ignorados)
         saldo_banco = banco_info.get("saldo")
         diferencia = (round(saldo - float(saldo_banco), 2)
                       if saldo_banco is not None else None)
@@ -4452,6 +4465,9 @@ class ModuloBancoApp:
         ctk.CTkButton(f_btns, text="✅ Conciliar Seleccionados", font=(FAMILIA, 12, "bold"),
                       fg_color="#27ae60", hover_color="#1e8449",
                       command=self.conciliar_seleccionados).pack(side="left", padx=4)
+        ctk.CTkButton(f_btns, text="🔓 Desconciliar", width=140, font=(FAMILIA, 12, "bold"),
+                      fg_color="#7f8c8d", hover_color="#5d6d7e",
+                      command=self.deshacer_conciliacion_asiento).pack(side="left", padx=4)
 
         f_btns2 = ctk.CTkFrame(self.tab_conciliacion, fg_color="transparent")
         f_btns2.pack(fill="x", padx=5, pady=(0, 8))
@@ -4470,9 +4486,6 @@ class ModuloBancoApp:
         ctk.CTkButton(f_btns2, text="♻️ Restaurar Eliminados", font=(FAMILIA, 12, "bold"),
                       fg_color="#16a085", hover_color="#117a65",
                       command=self.restaurar_ignorados).pack(side="left", padx=4)
-        ctk.CTkButton(f_btns2, text="🗑️ Eliminar Ocultos", font=(FAMILIA, 12, "bold"),
-                      fg_color="#922b21", hover_color="#641e16",
-                      command=self.eliminar_ocultos_definitivo).pack(side="left", padx=4)
         ctk.CTkButton(f_btns2, text="💾 Exportar", font=(FAMILIA, 12, "bold"),
                       fg_color="#7f8c8d", hover_color="#606b6b",
                       command=self.exportar_reporte).pack(side="left", padx=4)
@@ -4597,6 +4610,8 @@ class ModuloBancoApp:
         self.tabla_conc.bind("<Control-Button-1>", lambda e: self._menu_contextual_movimiento(
             e, self.tabla_conc, self.filas_conciliacion))
         self.tabla_conc.tag_configure("conciliado", background="#d5f5e3")
+        self.tabla_conc.tag_configure("conciliado_sin_estado", background="#d1f2eb",
+                                      foreground="#117864")
         self.tabla_conc.tag_configure("pendiente", background="#fef9e7")
         self.tabla_conc.tag_configure("diferencia", background="#fadbd8")
         self.tabla_conc.tag_configure("estado_cuenta", background="#d6eaf8")
@@ -5265,7 +5280,8 @@ class ModuloBancoApp:
                                     COALESCE(b.estado,''), COALESCE(b.descripcion,''),
                                     UPPER(TRIM(COALESCE(f.numero_documento,
                                                         f2.numero_documento, ''))),
-                                    COALESCE(b.tabla,''), COALESCE(b.id_movimiento,0)
+                                    COALESCE(b.tabla,''), COALESCE(b.id_movimiento,0),
+                                    COALESCE(b.id_gasto_compras,0)
                              FROM conciliacion_bancaria b
                              LEFT JOIN pagos_comprobantes p
                                     ON (b.tabla = 'pagos_comprobantes' AND p.id = b.id_movimiento)
@@ -5298,6 +5314,7 @@ class ModuloBancoApp:
                 "id": fila[0], "fecha": fila[1], "monto": float(fila[2] or 0),
                 "origen": origen, "estado": str(fila[4] or ""),
                 "descripcion": str(fila[5] or ""), "numero": str(fila[6] or ""),
+                "id_gasto_compras": int(fila[9] or 0),
                 "_prioridad": self._prioridad_asiento(origen, fila[4]),
                 "_raw": fila,
             })
@@ -5496,7 +5513,8 @@ class ModuloBancoApp:
         for grupo in grupos:
             ordenados = sorted(
                 grupo["asientos"],
-                key=lambda a: (self._prioridad_asiento(a[3], a[4]),
+                key=lambda a: (0 if (len(a) > 9 and a[9]) else 1,
+                                self._prioridad_asiento(a[3], a[4]),
                                0 if clave_fecha(a[1]) in grupo.get("fechas", set()) else 1,
                                a[0]))
             # Se conservan tantos asientos como líneas tenga el estado de cuenta
@@ -8122,35 +8140,313 @@ class ModuloBancoApp:
         self.generar_reporte()
 
     def restaurar_ignorados(self):
-        """Vuelve a mostrar los movimientos que se habían eliminado de la lista."""
+        """♻️ Muestra los movimientos descartados y restaura los que elija."""
         banco = self.banco_seleccionado()
         if not banco:
             return
-        if not messagebox.askyesno(
-                "Restaurar movimientos",
-                f"¿Volver a mostrar en la conciliación los movimientos que eliminó "
-                f"en {construir_etiqueta_banco(banco)}?\n\n"
-                "Se quitarán de la lista de descartados (no se vuelve a crear nada: "
-                "los movimientos del sistema y del estado de cuenta siguen intactos).",
-                parent=self.parent_frame):
-            return
         conn = conectar_db(silencioso=True)
+        if not conn:
+            messagebox.showerror("Restaurar descartados",
+                                 "Sin conexión a la base de datos.",
+                                 parent=self.parent_frame)
+            return
         try:
-            if conn:
-                with conn.cursor() as c:
-                    c.execute("DELETE FROM conciliacion_ignorados WHERE banco = %s",
-                              (banco.get("banco", ""),))
-                conn.commit()
-        except Exception as e:
-            messagebox.showerror("Error", f"No se pudo restaurar:\n{e}", parent=self.parent_frame)
+            with conn.cursor() as c:
+                c.execute("""SELECT id, fecha, COALESCE(origen,''), COALESCE(tabla,''),
+                                    COALESCE(id_movimiento,0), COALESCE(descripcion,''),
+                                    COALESCE(monto,0), COALESCE(creado::text,'')
+                             FROM conciliacion_ignorados
+                             WHERE UPPER(COALESCE(banco,'')) = UPPER(%s)
+                               AND COALESCE(definitivo,FALSE) = FALSE
+                             ORDER BY fecha, id""", (banco.get("banco", ""),))
+                datos = list(c.fetchall())
+        except Exception as error:
+            messagebox.showerror("Restaurar descartados",
+                                 "No se pudieron leer los descartados:\n%s" % error,
+                                 parent=self.parent_frame)
             return
         finally:
-            if conn:
+            liberar_conexion(conn)
+        if not datos:
+            messagebox.showinfo("Restaurar descartados",
+                                "No hay movimientos descartados en este banco.",
+                                parent=self.parent_frame)
+            return
+
+        v = ctk.CTkToplevel(self.parent_frame)
+        v.title("♻️ Restaurar movimientos descartados")
+        v.geometry("980x560")
+        v.transient(self.parent_frame)
+        try:
+            v.grab_set()
+            traer_al_frente(v)
+        except Exception:
+            pass
+
+        ctk.CTkLabel(v, text="Movimientos descartados de %s"
+                     % construir_etiqueta_banco(banco),
+                     font=(FAMILIA, 15, "bold"), text_color="#1f538d").pack(
+            anchor="w", padx=16, pady=(14, 2))
+        ctk.CTkLabel(v, text="Seleccione uno o varios (Ctrl/Shift) y restaure solo los que necesite. "
+                             "Los pagos, cobros y líneas del estado de cuenta no se borran.",
+                     font=(FAMILIA, 10), text_color="#566573").pack(anchor="w", padx=16)
+        barra = ctk.CTkFrame(v, fg_color="transparent")
+        barra.pack(fill="x", padx=16, pady=(8, 4))
+        ctk.CTkLabel(barra, text="🔎 Buscar:", font=(FAMILIA, 11, "bold")).pack(side="left")
+        ent_buscar = ctk.CTkEntry(barra, placeholder_text="fecha, descripción, origen...", width=360)
+        ent_buscar.pack(side="left", padx=(6, 12))
+        lbl_cuenta = ctk.CTkLabel(barra, text="", font=(FAMILIA, 11), text_color="#566573")
+        lbl_cuenta.pack(side="right")
+
+        marco = ctk.CTkFrame(v, fg_color="white", corner_radius=8)
+        marco.pack(fill="both", expand=True, padx=16, pady=(0, 6))
+        columnas = ("fecha", "origen", "documento", "descripcion", "monto", "creado")
+        tree = ttk.Treeview(marco, columns=columnas, show="headings",
+                            selectmode="extended", height=14)
+        for col, titulo, ancho in (("fecha", "Fecha", 95), ("origen", "Origen", 125),
+                                   ("documento", "Documento / ID", 150),
+                                   ("descripcion", "Descripción", 360),
+                                   ("monto", "Monto", 110), ("creado", "Descartado", 140)):
+            tree.heading(col, text=titulo)
+            tree.column(col, width=ancho, anchor="w" if col == "descripcion" else "center",
+                        stretch=col == "descripcion")
+        vs = ttk.Scrollbar(marco, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=vs.set)
+        tree.pack(side="left", fill="both", expand=True, padx=4, pady=4)
+        vs.pack(side="right", fill="y", pady=4)
+
+        def origen_legible(origen, tabla):
+            o = str(origen or "")
+            t = str(tabla or "")
+            if o in ("estado_cuenta", "e") or t == "estado_cuenta":
+                return "Estado de cuenta"
+            if o.startswith("s:") or o == "sistema":
+                return "Sistema"
+            if o == "manual":
+                return "Manual"
+            return o or "—"
+
+        def documento(r):
+            tabla = str(r[3] or "")
+            try:
+                idm = int(r[4] or 0)
+            except Exception:
+                idm = 0
+            if tabla and idm:
+                return "%s #%s" % (tabla, idm)
+            return tabla or "—"
+
+        def pintar():
+            for item in tree.get_children():
+                tree.delete(item)
+            q = str(ent_buscar.get() or "").strip().lower()
+            visibles = 0
+            for r in datos:
+                texto = " ".join((str(r[1] or ""), origen_legible(r[2], r[3]),
+                                  str(r[5] or ""), str(r[6] or ""))).lower()
+                if q and q not in texto:
+                    continue
+                tree.insert("", "end", iid=str(r[0]), values=(
+                    r[1] or "", origen_legible(r[2], r[3]), documento(r),
+                    r[5] or "", formatear_monto(float(r[6] or 0)), r[7] or ""))
+                visibles += 1
+            lbl_cuenta.configure(text="%d de %d registros" % (visibles, len(datos)))
+
+        ent_buscar.bind("<KeyRelease>", lambda _e: pintar())
+        pintar()
+
+        def restaurar_ids(ids):
+            ids = [int(i) for i in ids]
+            if not ids:
+                messagebox.showinfo("Restaurar descartados",
+                                    "Seleccione al menos un movimiento.",
+                                    parent=v)
+                return
+            if not messagebox.askyesno(
+                    "Restaurar descartados",
+                    "¿Volver a mostrar %d movimiento(s) en la conciliación?" % len(ids),
+                    parent=v):
+                return
+            conn = conectar_db(silencioso=True)
+            if not conn:
+                messagebox.showerror("Restaurar descartados",
+                                     "Sin conexión a la base de datos.", parent=v)
+                return
+            try:
+                with conn.cursor() as c:
+                    c.execute("""DELETE FROM conciliacion_ignorados
+                                 WHERE UPPER(COALESCE(banco,'')) = UPPER(%s)
+                                   AND id = ANY(%s)""", (banco.get("banco", ""), ids))
+                conn.commit()
+            except Exception as error:
+                conn.rollback()
+                messagebox.showerror("Restaurar descartados",
+                                     "No se pudo restaurar:\n%s" % error, parent=v)
+                return
+            finally:
                 liberar_conexion(conn)
-        registrar_auditoria(self.usuario_activo, "Banco",
-                            f"Restauró los movimientos eliminados de la conciliación en "
-                            f"{construir_etiqueta_banco(banco)}")
-        self.generar_reporte()
+            restaurar_ids.restaurados += len(ids)
+            registrar_auditoria(getattr(self, "usuario_activo", "Sistema"), "Banco",
+                                "Restauró %d movimiento(s) descartado(s) de %s"
+                                % (len(ids), construir_etiqueta_banco(banco)))
+            for id_mov in ids:
+                try:
+                    tree.delete(str(id_mov))
+                except Exception:
+                    pass
+            datos[:] = [r for r in datos if int(r[0]) not in ids]
+            pintar()
+            try:
+                self.generar_reporte()
+            except Exception:
+                pass
+            if not datos:
+                v.destroy()
+        restaurar_ids.restaurados = 0
+
+        def eliminar_definitivo(ids):
+            """Borra definitivamente líneas del estado de cuenta seleccionadas.
+
+            Solo se permite con líneas del estado de cuenta: los asientos del
+            sistema se restauran/descartan, pero no se borran desde aquí porque
+            representan pagos/cobros reales.
+            """
+            ids = [int(i) for i in ids]
+            if not ids:
+                messagebox.showinfo("Eliminar definitivamente",
+                                    "Seleccione al menos un movimiento.", parent=v)
+                return
+            seleccion = [r for r in datos if int(r[0]) in ids]
+            lineas = [r for r in seleccion
+                      if str(r[2] or "") in ("estado_cuenta", "e")
+                      or str(r[3] or "") == "estado_cuenta"]
+            sistema = [r for r in seleccion if r not in lineas]
+            detalle = "\n".join(
+                "• %s   %s   %s   [%s]" % (
+                    r[1], formatear_monto(float(r[6] or 0)),
+                    str(r[5] or "")[:55],
+                    "Estado de cuenta" if r in lineas else "Sistema/Manual")
+                for r in seleccion[:8])
+            if len(seleccion) > 8:
+                detalle += "\n… y %d más" % (len(seleccion) - 8)
+            partes = []
+            if lineas:
+                partes.append("%d línea(s) del estado de cuenta se borrarán del PDF y de la lista."
+                              % len(lineas))
+            if sistema:
+                partes.append(
+                    "%d asiento(s) del sistema/manual quedarán DESCARTADOS DEFINITIVAMENTE: "
+                    "no volverán a la conciliación ni a esta lista, pero el pago, cobro o "
+                    "factura de origen se conserva." % len(sistema))
+            if not messagebox.askyesno(
+                    "Eliminar definitivamente",
+                    "Se procesarán %d movimiento(s):\n\n%s\n\n%s\n\n"
+                    "Se guardará un respaldo JSON. Esta acción no se puede deshacer desde "
+                    "el programa.\n\n¿Continuar?"
+                    % (len(seleccion), detalle, "\n".join(partes)),
+                    parent=v):
+                return
+            ids_lineas = [int(r[0]) for r in lineas]
+            ids_sistema = [int(r[0]) for r in sistema]
+            ids_todos = ids_lineas + ids_sistema
+            borradas_pdf = []
+            conn = conectar_db(silencioso=True)
+            if not conn:
+                messagebox.showerror("Eliminar definitivamente",
+                                     "Sin conexión a la base de datos.", parent=v)
+                return
+            try:
+                with conn.cursor() as c:
+                    for r in lineas:
+                        fecha_iso = clave_fecha(r[1]) or str(r[1] or "")
+                        monto = float(r[6] or 0)
+                        desc = str(r[5] or "")
+                        base_sql = """SELECT id FROM conciliacion_movimientos_pdf
+                                      WHERE UPPER(COALESCE(banco,'')) = UPPER(%s)
+                                        AND fecha = %s
+                                        AND ABS(COALESCE(monto,0) - %s) <= 0.005"""
+                        params = (banco.get("banco", ""), fecha_iso, monto)
+                        c.execute(base_sql + " AND descripcion = %s ORDER BY id LIMIT 1",
+                                  params + (desc,))
+                        fila_pdf = c.fetchone()
+                        if not fila_pdf and desc:
+                            c.execute(base_sql + " AND descripcion LIKE %s ORDER BY id LIMIT 1",
+                                      params + (desc[:18] + "%",))
+                            fila_pdf = c.fetchone()
+                        if fila_pdf:
+                            c.execute("DELETE FROM conciliacion_movimientos_pdf WHERE id=%s",
+                                      (fila_pdf[0],))
+                            borradas_pdf.append(fila_pdf[0])
+                        c.execute("DELETE FROM conciliacion_ignorados WHERE id=%s",
+                                  (int(r[0]),))
+                    for r in sistema:
+                        c.execute("""UPDATE conciliacion_ignorados
+                                     SET definitivo = TRUE
+                                     WHERE id = %s
+                                       AND UPPER(COALESCE(banco,'')) = UPPER(%s)""",
+                                  (int(r[0]), banco.get("banco", "")))
+                conn.commit()
+            except Exception as error:
+                conn.rollback()
+                messagebox.showerror("Eliminar definitivamente",
+                                     "No se pudo eliminar:\n%s" % error, parent=v)
+                return
+            finally:
+                liberar_conexion(conn)
+            try:
+                carpeta = os.path.join(os.path.dirname(os.path.abspath(__file__)), "respaldos")
+                os.makedirs(carpeta, exist_ok=True)
+                ruta = os.path.join(carpeta, "eliminar_definitivo_%s.json"
+                                    % datetime.now().strftime("%Y-%m-%d_%H%M%S"))
+                with open(ruta, "w", encoding="utf-8") as fh:
+                    json.dump({"creado": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                               "banco": banco.get("banco", ""),
+                               "cuenta": banco.get("cuenta", ""),
+                               "lineas": [{"id": r[0], "fecha": r[1], "origen": r[2],
+                                           "tabla": r[3], "descripcion": r[5],
+                                           "monto": float(r[6] or 0)} for r in lineas],
+                               "sistema": [{"id": r[0], "fecha": r[1], "origen": r[2],
+                                            "tabla": r[3], "descripcion": r[5],
+                                            "monto": float(r[6] or 0)} for r in sistema],
+                               "pdf_borradas": borradas_pdf}, fh,
+                              ensure_ascii=False, indent=1)
+            except Exception as error:
+                print("[Ocultos] respaldo:", error)
+            registrar_auditoria(
+                getattr(self, "usuario_activo", "Sistema"), "Banco",
+                "Eliminó definitivamente %d línea(s) del estado de cuenta y descartó "
+                "%d asiento(s) del sistema/manual de %s"
+                % (len(lineas), len(sistema), construir_etiqueta_banco(banco)))
+            for id_mov in ids_todos:
+                try:
+                    tree.delete(str(id_mov))
+                except Exception:
+                    pass
+            datos[:] = [r for r in datos if int(r[0]) not in ids_todos]
+            pintar()
+            try:
+                self.generar_reporte()
+            except Exception:
+                pass
+            if not datos:
+                v.destroy()
+
+        barra_btn = ctk.CTkFrame(v, fg_color="transparent")
+        barra_btn.pack(fill="x", padx=16, pady=(0, 12))
+        ctk.CTkButton(barra_btn, text="♻️ Restaurar seleccionados", width=210,
+                      fg_color="#16a085", hover_color="#117a65",
+                      command=lambda: restaurar_ids(tree.selection())).pack(side="left", padx=4)
+        ctk.CTkButton(barra_btn, text="Restaurar todos", width=150,
+                      fg_color="#7f8c8d", hover_color="#606b6b",
+                      command=lambda: restaurar_ids([str(r[0]) for r in datos])).pack(
+            side="left", padx=4)
+        ctk.CTkButton(barra_btn, text="🗑️ Eliminar definitivamente", width=230,
+                      fg_color="#a93226", hover_color="#7b241c",
+                      command=lambda: eliminar_definitivo(tree.selection())).pack(
+            side="left", padx=4)
+        ctk.CTkButton(barra_btn, text="Cerrar", width=110,
+                      fg_color="#34495e", hover_color="#2c3e50",
+                      command=v.destroy).pack(side="right", padx=4)
 
     @staticmethod
     def _mes_desplazado(mes_key, delta):
@@ -8313,6 +8609,88 @@ class ModuloBancoApp:
         if not a or not b:
             return True
         return a == b or a.endswith(b) or b.endswith(a)
+
+    def _crear_asientos_antes_inicio(self, banco, bank_movs, usados, filas):
+        """🕰️ Líneas del banco ANTERIORES a la fecha de inicio de la cuenta.
+
+        El saldo inicial configurado ya incluye esos movimientos, así que el
+        sistema no tiene asientos para ellos. Se crean como asiento manual
+        conciliado (no afectan el saldo, porque están antes de la fecha de
+        inicio) para que no queden como «faltantes».
+        """
+        fecha_inicio = clave_fecha((banco or {}).get("fecha", ""))
+        if not fecha_inicio:
+            return 0
+        pendientes = []
+        for i, b in enumerate(bank_movs):
+            if i in usados:
+                continue
+            f_linea = clave_fecha(b.get("fecha"))
+            if f_linea and f_linea < fecha_inicio:
+                pendientes.append((i, b))
+        if not pendientes:
+            return 0
+        conn = conectar_db(silencioso=True)
+        if not conn:
+            return 0
+        creados = 0
+        try:
+            with conn.cursor() as c:
+                for i, b in pendientes:
+                    monto = float(b.get("monto") or 0)
+                    desc = str(b.get("descripcion") or "")
+                    fecha_bd = fecha_para_mostrar(b.get("fecha"))
+                    c.execute("""SELECT id FROM conciliacion_bancaria
+                                 WHERE UPPER(COALESCE(banco,'')) = UPPER(%s)
+                                   AND COALESCE(cuenta,'') = %s
+                                   AND COALESCE(origen,'') = 'manual'
+                                   AND COALESCE(fecha,'') = %s
+                                   AND ABS(COALESCE(monto,0) - %s) < 0.005
+                                   AND COALESCE(descripcion,'') = %s
+                                 ORDER BY id LIMIT 1""",
+                              (banco.get("banco", ""), banco.get("cuenta", "") or "",
+                               fecha_bd, monto, desc))
+                    r = c.fetchone()
+                    if r:
+                        id_as = r[0]
+                        c.execute("""UPDATE conciliacion_bancaria
+                                     SET estado='conciliado', fecha_conciliacion=%s
+                                     WHERE id=%s AND COALESCE(estado,'') <> 'conciliado'""",
+                                  (datetime.now().strftime("%d/%m/%Y"), id_as))
+                    else:
+                        c.execute("""INSERT INTO conciliacion_bancaria
+                            (banco, cuenta, fecha, descripcion, monto, tipo, origen,
+                             id_movimiento, estado, fecha_conciliacion)
+                            VALUES (%s,%s,%s,%s,%s,%s,'manual',0,'conciliado',%s)
+                            RETURNING id""",
+                            (banco.get("banco", ""), banco.get("cuenta", "") or "",
+                             fecha_bd, desc, monto,
+                             "ingreso" if monto >= 0 else "egreso",
+                             datetime.now().strftime("%d/%m/%Y")))
+                        id_as = c.fetchone()[0]
+                        creados += 1
+                    filas.append({"id": id_as, "fecha": fecha_bd,
+                                  "descripcion": desc, "monto": monto,
+                                  "origen": "manual", "tabla": "",
+                                  "estado": "conciliado", "saldo": b.get("saldo"),
+                                  "fecha_banco": b.get("fecha"),
+                                  "descripcion_banco": desc, "documento": ""})
+                    usados.add(i)
+            conn.commit()
+        except Exception as error:
+            conn.rollback()
+            print("[Conciliación] asientos antes del inicio:", error)
+        finally:
+            liberar_conexion(conn)
+        if creados:
+            try:
+                registrar_auditoria(getattr(self, "usuario_activo", "Sistema"), "Banco",
+                                    "Creó %d asiento(s) automático(s) de líneas anteriores "
+                                    "a la fecha de inicio de %s"
+                                    % (creados, construir_etiqueta_banco(banco)))
+            except Exception:
+                pass
+        return creados
 
     def _periodo_cerrado(self, banco, mes_key):
         """Devuelve el cierre del mes (o None)."""
@@ -9123,6 +9501,13 @@ class ModuloBancoApp:
                 if normalizar_fecha(d.get("fecha_sistema", "")).startswith(mes_key)
                 or normalizar_fecha(d.get("fecha_banco", "")).startswith(mes_key)]
 
+        # 🕰️ Líneas anteriores a la fecha de inicio: se crean como asiento manual
+        #    conciliado para que el estado de cuenta no muestre faltantes falsos.
+        try:
+            self._crear_asientos_antes_inicio(banco, bank_movs, usados, filas)
+        except Exception as error_ini:
+            print("[Conciliación] asientos antes del inicio:", error_ini)
+
         for i, b in enumerate(bank_movs):
             if i not in usados:
                 filas.append({**b, "id": 0, "tipo": "ingreso" if b["monto"] > 0 else "egreso",
@@ -9231,9 +9616,9 @@ class ModuloBancoApp:
         if mes_key:
             etiqueta_mes = self.cmb_mes.get()
             txt = (f"Banco: {construir_etiqueta_banco(banco)}   |   Mes: {etiqueta_mes}   |   "
-                   f"Sistema (neto): {formatear_monto(neto_sistema)}   |   "
-                   f"Estado de cuenta (neto): {formatear_monto(neto_pdf)}   |   "
-                   f"Diferencia: {formatear_monto(diferencia_mes)}")
+                   f"Neto del mes (sistema): {formatear_monto(neto_sistema)}   |   "
+                   f"Neto del mes (banco): {formatear_monto(neto_pdf)}   |   "
+                   f"Diferencia del mes: {formatear_monto(diferencia_mes)}")
         else:
             saldo_sistema = saldo_inicial + neto_sistema
             if self.saldo_final_estado is not None:
@@ -9368,7 +9753,12 @@ class ModuloBancoApp:
         _ok_f = getattr(self, "_periodos_ok", None)
         _ok_f = _ok_f if isinstance(_ok_f, (set, frozenset)) else set()
         if _mes_f and _mes_f not in _ok_f and f.get("origen") != "estado_cuenta":
-            estado_txt = "⏳ Falta el estado de cuenta"
+            # 🟢 Si el usuario ya lo concilió manualmente, se respeta esa marca
+            #    aunque todavía no haya estado de cuenta del mes.
+            if estado == "conciliado":
+                estado_txt = "✅ Conciliado (sin estado de cuenta)"
+            else:
+                estado_txt = "⏳ Falta el estado de cuenta"
         elif f.get("_pendiente_siguiente"):
             estado_txt = "⏳ Pendiente próximo estado"
         elif estado == "conciliado":
@@ -9412,6 +9802,8 @@ class ModuloBancoApp:
         _ok_t = getattr(self, "_periodos_ok", None)
         _ok_t = _ok_t if isinstance(_ok_t, (set, frozenset)) else set()
         if _mes_t and _mes_t not in _ok_t and f.get("origen") != "estado_cuenta":
+            if estado == "conciliado":
+                return "conciliado_sin_estado"
             return "sin_estado"
         if f.get("_pendiente_siguiente"):
             return "pendiente"

@@ -1,0 +1,57 @@
+{
+ "creado": "2026-11-27 11:29",
+ "banco": "BCP",
+ "cuenta": "194-7374220-0-69",
+ "grupos": [
+  {
+   "fecha": "2026-09-17",
+   "monto": 0.2,
+   "conservar": {
+    "id": 153
+   },
+   "asientos": [
+    {
+     "id": 153,
+     "fecha": "17/09/2026",
+     "monto": -0.2,
+     "origen": "manual",
+     "estado": "conciliado",
+     "descripcion": "IMPUESTO ITF INT - 0909"
+    },
+    {
+     "id": 6,
+     "fecha": "17/09/2026",
+     "monto": -0.2,
+     "origen": "manual",
+     "estado": "conciliado",
+     "descripcion": "Administrativos - Comisiones y Gastos Bancarios - Impuesto ITF"
+    }
+   ]
+  },
+  {
+   "fecha": "2026-09-24",
+   "monto": 0.1,
+   "conservar": {
+    "id": 154
+   },
+   "asientos": [
+    {
+     "id": 154,
+     "fecha": "24/09/2026",
+     "monto": -0.1,
+     "origen": "manual",
+     "estado": "conciliado",
+     "descripcion": "IMPUESTO ITF INT - 0909"
+    },
+    {
+     "id": 8,
+     "fecha": "24/09/2026",
+     "monto": -0.1,
+     "origen": "manual",
+     "estado": "conciliado",
+     "descripcion": "Administrativos - Comisiones y Gastos Bancarios - Impuesto ITF"
+    }
+   ]
+  }
+ ]
+}

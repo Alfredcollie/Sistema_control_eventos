@@ -3205,6 +3205,17 @@ def facturas_que_cancela(archivo_ruta="", numero_operacion=""):
         print("Aviso - facturas del comprobante:", e)
     return filas
 
+def texto_facturas_canceladas(filas, formato_moneda=None):
+    """Texto listo para mostrar con las facturas que cancela un comprobante."""
+    if not filas:
+        return ""
+    _fmt = formato_moneda or formatear_moneda
+    lineas = []
+    for numero, proveedor, monto, fecha in filas:
+        lineas.append("• %s  %s  %s  (%s)" % (
+            numero, str(proveedor or "")[:28], _fmt(monto), fecha))
+    return "\n".join(lineas)
+
 def nombre_tercero_desde_texto(texto):
     """Nombre de quien hizo el pago (el tercero) según su comprobante."""
     lineas = [l.strip() for l in str(texto or "").splitlines() if l.strip()]
@@ -7951,7 +7962,7 @@ class FacturasRecibidasTab:
     def _mostrar_facturas_del_comprobante(self, ruta_comprobante):
         """🔎 Detalle de las facturas que cancela un mismo comprobante de pago."""
         try:
-            from modulo_banco import facturas_que_cancela_comprobante, texto_facturas_canceladas
+            from modulo_banco import facturas_que_cancela_comprobante
             filas = facturas_que_cancela_comprobante(ruta_comprobante or "", "")
         except Exception as e:
             return messagebox.showerror("Comprobante", "No se pudo consultar: %s" % e)

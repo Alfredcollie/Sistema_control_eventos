@@ -3691,8 +3691,19 @@ class ModuloBancoApp:
                                         text_color="#2980b9")
         self.lbl_tx_modo.pack(anchor="w", padx=12, pady=(0, 10))
 
-        ctk.CTkLabel(self.tab_transferencias, text="Historial de transferencias:",
-                     font=(FAMILIA, 13, "bold"), text_color="#1f538d").pack(anchor="w", padx=5, pady=(0, 4))
+        f_hist = ctk.CTkFrame(self.tab_transferencias, fg_color="transparent")
+        f_hist.pack(fill="x", padx=5, pady=(0, 4))
+        ctk.CTkLabel(f_hist, text="Historial de transferencias:",
+                     font=(FAMILIA, 13, "bold"), text_color="#1f538d").pack(side="left")
+        self.cmb_tx_mes = ctk.CTkComboBox(f_hist, values=["Todos"], width=150, state="readonly",
+                                          command=lambda _v: self._pintar_tx_visibles())
+        self.cmb_tx_mes.pack(side="right")
+        self.cmb_tx_mes.set("Todos")
+        ctk.CTkLabel(f_hist, text="Mes:", font=(FAMILIA, 11, "bold")).pack(side="right", padx=(8, 4))
+        self._tx_filas = []
+        self._tx_orden_col = "fecha"
+        self._tx_orden_asc = False
+        self._tx_titulos = {}
         f_tabla = ctk.CTkFrame(self.tab_transferencias, fg_color="transparent")
         f_tabla.pack(fill="both", expand=True, padx=5, pady=(0, 5))
         columnas = ("fecha", "origen", "destino", "descripcion", "monto", "comision", "total", "referencia")
@@ -3706,7 +3717,9 @@ class ModuloBancoApp:
                                  ("comision", "Comisión", 100, "e"),
                                  ("total", "Total debitado", 130, "e"),
                                  ("referencia", "Referencia", 150, "w")):
-            self.tabla_tx.heading(col, text=txt)
+            self._tx_titulos[col] = txt
+            self.tabla_tx.heading(col, text=txt + (" ▼" if col == "fecha" else ""),
+                                  command=lambda c=col: self._ordenar_transferencias(c))
             self.tabla_tx.column(col, width=w, anchor=anc)
         vsb = ttk.Scrollbar(f_tabla, orient="vertical", command=self.tabla_tx.yview)
         hsb = ttk.Scrollbar(f_tabla, orient="horizontal", command=self.tabla_tx.xview)
@@ -4289,12 +4302,60 @@ class ModuloBancoApp:
         return rows
 
     def _pintar_transferencias(self, filas):
-        """Dibuja el historial ya cargado (no consulta la base)."""
-        self._transferencias_por_id = {int(t["id"]): t for t in filas}
+        """Guarda el historial y lo dibuja con el filtro/orden elegidos."""
+        self._tx_filas = list(filas or [])
+        self._transferencias_por_id = {int(t["id"]): t for t in self._tx_filas}
+        meses = sorted({clave_fecha(t.get("fecha"))[:7] for t in self._tx_filas
+                        if clave_fecha(t.get("fecha"))})
+        valores = ["Todos"] + ["%s/%s" % (m[5:7], m[:4]) for m in meses]
+        actual = self.cmb_tx_mes.get() if hasattr(self, "cmb_tx_mes") else "Todos"
+        self.cmb_tx_mes.configure(values=valores)
+        if actual not in valores:
+            self.cmb_tx_mes.set("Todos")
+        self._pintar_tx_visibles()
+
+    def _clave_orden_tx(self, t, col):
+        if col == "fecha":
+            return clave_fecha(t.get("fecha")) or ""
+        if col == "total":
+            return float(t.get("monto") or 0) + float(t.get("comision") or 0)
+        if col in ("monto", "comision"):
+            return float(t.get(col) or 0)
+        return str(t.get(col) or "").lower()
+
+    def _ordenar_transferencias(self, col):
+        if self._tx_orden_col == col:
+            self._tx_orden_asc = not self._tx_orden_asc
+        else:
+            self._tx_orden_col = col
+            self._tx_orden_asc = True
+        for c, titulo in self._tx_titulos.items():
+            flecha = ""
+            if c == self._tx_orden_col:
+                flecha = " ▲" if self._tx_orden_asc else " ▼"
+            self.tabla_tx.heading(c, text=titulo + flecha,
+                                  command=lambda cc=c: self._ordenar_transferencias(cc))
+        self._pintar_tx_visibles()
+
+    def _pintar_tx_visibles(self):
         try:
             self.tabla_tx.delete(*self.tabla_tx.get_children())
         except Exception:
             return
+        filas = list(self._tx_filas)
+        seleccion = self.cmb_tx_mes.get() if hasattr(self, "cmb_tx_mes") else "Todos"
+        if seleccion and seleccion != "Todos":
+            try:
+                mm, aa = seleccion.split("/")
+                clave = "%s-%s" % (aa, mm)
+                filas = [t for t in filas if clave_fecha(t.get("fecha"))[:7] == clave]
+            except Exception:
+                pass
+        try:
+            filas = sorted(filas, key=lambda t: self._clave_orden_tx(t, self._tx_orden_col),
+                           reverse=not self._tx_orden_asc)
+        except Exception:
+            pass
         for t in filas:
             self.tabla_tx.insert("", tk.END, iid=str(t["id"]),
                                  values=(fecha_para_mostrar(t["fecha"]), t["origen"], t["destino"],

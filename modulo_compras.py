@@ -8994,6 +8994,28 @@ class FacturasRecibidasTab:
         id_fact = id_factura or self._id_factura_seleccionada()
         if not id_fact:
             return
+        # 🛡️ No dejar pagos huérfanos si se elimina la factura.
+        try:
+            _c_p = conectar_db(silencioso=True)
+            if _c_p:
+                try:
+                    with _c_p.cursor() as _cp:
+                        _cp.execute("SELECT COUNT(*) FROM pagos_comprobantes WHERE id_factura = %s",
+                                    (id_fact,))
+                        _n_pagos = int(_cp.fetchone()[0] or 0)
+                finally:
+                    liberar_conexion(_c_p)
+            else:
+                _n_pagos = 0
+        except Exception:
+            _n_pagos = 0
+        if _n_pagos:
+            return messagebox.showwarning(
+                "No se puede eliminar",
+                "Esta factura tiene %d pago(s) registrado(s).\n\n"
+                "Elimine o reasigne esos pagos primero; si no, quedarían huérfanos "
+                "y afectarían el saldo del Banco." % _n_pagos,
+                parent=ventana_para_mensaje(getattr(self, "main_root", None)))
         mov_banco = None
         try:
             conn_b = conectar_db(silencioso=True)
@@ -9282,6 +9304,27 @@ class FacturasRecibidasTab:
         ctk.CTkButton(f_scroll, text="💾 Guardar Cambios", font=("Arial", 12, "bold"), fg_color="#27ae60", hover_color="#1e8449", command=guardar_cambios).pack(fill="x", padx=10, pady=(15, 5))
 
         def eliminar_registro():
+            # 🛡️ No permitir pagos huérfanos.
+            _n_pagos_edit = 0
+            try:
+                _c_p_edit = conectar_db(silencioso=True)
+                if _c_p_edit:
+                    try:
+                        with _c_p_edit.cursor() as _cp_edit:
+                            _cp_edit.execute("SELECT COUNT(*) FROM pagos_comprobantes WHERE id_factura = %s",
+                                             (id_doc,))
+                            _n_pagos_edit = int(_cp_edit.fetchone()[0] or 0)
+                    finally:
+                        liberar_conexion(_c_p_edit)
+            except Exception:
+                _n_pagos_edit = 0
+            if _n_pagos_edit:
+                return messagebox.showwarning(
+                    "No se puede eliminar",
+                    "Esta factura tiene %d pago(s) registrado(s).\n\n"
+                    "Elimine o reasigne esos pagos primero; si no, quedarían huérfanos "
+                    "y afectarían el saldo del Banco." % _n_pagos_edit,
+                    parent=v_edit)
             if messagebox.askyesno("Confirmar Eliminación", "⚠️ ¿Desea eliminar completamente este registro?", parent=v_edit):
                 conn = obtener_conexion_segura(parent=v_edit)
                 if not conn: return
@@ -12080,6 +12123,10 @@ class CuentasPorPagarTab:
                     if not conn: return
                     cursor = conn.cursor()
                     cursor.execute("UPDATE pagos_comprobantes SET monto_pagado = %s, fecha_pago = %s, cuenta_origen = %s, numero_operacion = %s, archivo_ruta = COALESCE(NULLIF(%s, ''), archivo_ruta), comision = %s WHERE id = %s", (monto_total, nueva_fecha, nueva_cuenta, ent_edit_oper.get().strip(), ruta_comp["ruta"], comision_nueva, id_pago))
+                    # 🔄 Al corregir el pago, quitar el descarte y la conciliación anterior.
+                    cursor.execute("DELETE FROM conciliacion_ignorados WHERE tabla='pagos_comprobantes' AND id_movimiento=%s", (id_pago,))
+                    cursor.execute("DELETE FROM conciliacion_bancaria WHERE origen='s:pagos_comprobantes' AND id_movimiento=%s", (id_pago,))
+                    cursor.execute("DELETE FROM conciliacion_rechazos WHERE tabla='pagos_comprobantes' AND id_asiento=%s", (id_pago,))
                     conn.commit()
                     liberar_conexion(conn)
                     cache_sistema.invalidar()

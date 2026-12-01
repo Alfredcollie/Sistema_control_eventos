@@ -11129,12 +11129,112 @@ class ModuloBancoApp:
             else:
                 messagebox.showinfo("Comprobante", "No hay comprobante adjunto.", parent=v)
 
+        def _completar_datos_ocr(texto):
+            """Completa N° de operación, fecha y monto con el texto del OCR."""
+            if not texto:
+                return
+            avisos = []
+            try:
+                from modulo_compras import (extraer_numero_operacion,
+                                            extraer_fecha_comprobante)
+                numero_leido = extraer_numero_operacion(texto)
+                fecha_leida = extraer_fecha_comprobante(texto)
+            except Exception as error_op:
+                print("[Banco] OCR número/fecha:", error_op)
+                numero_leido, fecha_leida = "", ""
+            try:
+                monto_leido = monto_del_comprobante(texto)
+            except Exception:
+                monto_leido = 0.0
+            try:
+                if numero_leido and not ent_operacion.get().strip():
+                    ent_operacion.insert(0, numero_leido)
+                    avisos.append("N° operación: " + numero_leido)
+            except Exception:
+                pass
+            try:
+                if fecha_leida:
+                    ent_fecha.delete(0, "end")
+                    ent_fecha.insert(0, fecha_leida)
+                    avisos.append("Fecha: " + fecha_leida)
+            except Exception:
+                pass
+            try:
+                if monto_leido and not ent_monto.get().strip():
+                    ent_monto.insert(0, formatear_numero_entrada("%.2f" % float(monto_leido)))
+                    avisos.append("Monto: %.2f" % float(monto_leido))
+            except Exception:
+                pass
+            if avisos:
+                try:
+                    messagebox.showinfo(
+                        "Comprobante",
+                        "Se leyó el comprobante con OCR y se completó:\n"
+                        + " · ".join(avisos), parent=v)
+                except Exception:
+                    pass
+
+        def _procesar_soporte_ocr(ruta_elegida):
+            _fijar_soporte(ruta_elegida)
+            try:
+                lbl_soporte.configure(text="🔎 Leyendo OCR...", text_color="#b9770e")
+            except Exception:
+                pass
+
+            def trabajo_ocr_archivo():
+                texto = ""
+                try:
+                    import escaner as _motor_ocr
+                    if str(ruta_elegida).lower().endswith(".pdf"):
+                        import fitz as _fitz_ocr
+                        texto, _aviso = tx_soporte.leer_comprobante(
+                            ruta_elegida, extraer_texto_pdf, _motor_ocr, _fitz_ocr)
+                    else:
+                        # 📷 Imagen: probar original + ampliada y quedarse con la mejor.
+                        texto = self._lista_para_ocr(_motor_ocr, [ruta_elegida])
+                    texto = tx_soporte.normalizar_montos_ocr(texto)
+                except Exception as error_ocr:
+                    print("[Banco] OCR del comprobante:", error_ocr)
+
+                def aplicar():
+                    _pintar_soporte()
+                    _completar_datos_ocr(texto)
+                    if not texto:
+                        messagebox.showwarning(
+                            "Comprobante",
+                            "Se adjuntó el comprobante, pero el OCR no pudo leer los datos.\n"
+                            "Complete la fecha, el monto y el N° de operación a mano.",
+                            parent=v)
+
+                try:
+                    v.after(0, aplicar)
+                except Exception:
+                    pass
+
+            try:
+                threading.Thread(target=trabajo_ocr_archivo, daemon=True).start()
+            except Exception:
+                _pintar_soporte()
+
         def _elegir_soporte_archivo():
             elegido = seleccionar_archivo_dialogo(
                 "Comprobante del movimiento",
                 tipos=[("Documentos", "*.pdf *.jpg *.jpeg *.png"), ("Todos", "*.*")])
             if elegido:
-                _fijar_soporte(elegido[0] if isinstance(elegido, (list, tuple)) else elegido)
+                ruta_elegida = elegido[0] if isinstance(elegido, (list, tuple)) else elegido
+                _procesar_soporte_ocr(ruta_elegida)
+
+        def _escanear_soporte_multifuncional():
+            try:
+                import cargar_documento as _cd_escaner
+                ruta_escaneada = _cd_escaner._por_escaner(v)
+            except Exception as error_esc:
+                messagebox.showerror("Escáner",
+                                     "No se pudo abrir el escáner multifuncional:\n%s" % error_esc,
+                                     parent=v)
+                return
+            if ruta_escaneada:
+                _procesar_soporte_ocr(ruta_escaneada)
 
         def _escanear_soporte_telefono():
             try:
@@ -11165,6 +11265,17 @@ class ModuloBancoApp:
                     monto_leido = monto_del_comprobante(texto)
                 except Exception:
                     monto_leido = 0.0
+                # Respaldo con el lector de comprobantes de transferencia.
+                try:
+                    _datos_tx = tx_soporte.datos_comprobante(texto, monto_del_comprobante)
+                    if not numero_leido:
+                        numero_leido = str(_datos_tx.get("referencia") or "")
+                    if not fecha_leida:
+                        fecha_leida = str(_datos_tx.get("fecha") or "")
+                    if not monto_leido:
+                        monto_leido = float(_datos_tx.get("monto") or 0)
+                except Exception:
+                    pass
                 try:
                     if numero_leido and not ent_operacion.get().strip():
                         ent_operacion.insert(0, numero_leido)
@@ -11211,6 +11322,7 @@ class ModuloBancoApp:
                         try:
                             import escaner as _esc
                             texto = _esc.texto_de_resultados(_esc.ocr_paginas(paginas)) or ""
+                            texto = tx_soporte.normalizar_montos_ocr(texto)
                         except Exception as error_ocr:
                             print("[Banco] OCR del comprobante:", error_ocr)
                         try:
@@ -11237,6 +11349,13 @@ class ModuloBancoApp:
                 messagebox.showerror("Escáner",
                                      "No se pudo abrir el escáner: " + str(error_esc), parent=v)
 
+
+        ctk.CTkButton(f_soporte, text="📱 Teléfono", width=100, font=(FAMILIA, 10, "bold"),
+                      fg_color="#8e44ad", hover_color="#703688",
+                      command=_escanear_soporte_telefono).pack(side="left", padx=(6, 0))
+        ctk.CTkButton(f_soporte, text="🖨️ Multifuncional", width=145, font=(FAMILIA, 10, "bold"),
+                      fg_color="#6c3483", hover_color="#4a235a",
+                      command=_escanear_soporte_multifuncional).pack(side="left", padx=(6, 0))
 
         _pintar_soporte()
 

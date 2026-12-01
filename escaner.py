@@ -1461,8 +1461,11 @@ def _preparar_imagen_ocr(ruta):
         if escala > 1.0:
             gris = gris.resize((max(1, int(gris.width * escala)),
                                 max(1, int(gris.height * escala))), Image.LANCZOS)
-        gris = gris.filter(ImageFilter.UnsharpMask(radius=2, percent=180, threshold=2))
-        gris = ImageEnhance.Contrast(gris).enhance(1.4)
+            # 🖨️ En un A4 escaneado a 300 dpi ya hay resolución de sobra:
+            #    enfocar/contrastar de más borra el punto decimal de «S/ 300.00»
+            #    y el OCR lo termina leyendo como «30000».
+            gris = gris.filter(ImageFilter.UnsharpMask(radius=2, percent=180, threshold=2))
+            gris = ImageEnhance.Contrast(gris).enhance(1.4)
         carpeta = tempfile.mkdtemp(prefix="ocr_prep_")
         destino = os.path.join(carpeta, "prep_%s.png" % datetime.now().strftime("%H%M%S%f"))
         gris.save(destino, "PNG")
@@ -1590,21 +1593,9 @@ def _pdf_a_imagenes(rutas, dpi=300):
             for numero, pagina in enumerate(documento):
                 destino = os.path.join(carpeta, "pagina_%02d.png" % (numero + 1))
                 pagina.get_pixmap(dpi=dpi).save(destino)
-                # 🎛️ Se mejora la imagen: muchos escaneos salen "grises" y el OCR
-                #    lee mal (B por S, 1 por 9...). Se estira el contraste y se enfoca.
-                try:
-                    from PIL import Image, ImageFilter, ImageOps
-                    with Image.open(destino) as imagen:
-                        gris = ImageOps.grayscale(imagen)
-                        minimo, maximo = gris.getextrema()
-                        if maximo > minimo:
-                            gris = gris.point(lambda p: max(0, min(255, int(
-                                (p - minimo) * 255.0 / max(1, maximo - minimo)))))
-                        gris = gris.filter(ImageFilter.UnsharpMask(
-                            radius=2, percent=160, threshold=2))
-                        gris.save(destino, "PNG")
-                except Exception as e_img:
-                    print("Aviso - mejora de imagen del PDF:", e_img)
+                # 🎛️ No se reenfoca aquí: _preparar_imagen_ocr ya lo hace para
+                #    imágenes pequeñas y, en un A4 a 300 dpi, el exceso de
+                #    contraste hacía que «300.00» se leyera «30000».
                 salida.append(destino)
                 temporales.append(destino)
             documento.close()
@@ -1654,6 +1645,58 @@ def _girar_imagenes(rutas, grados):
         print("Aviso - girar imagenes para OCR:", e)
     return salida
 
+def _recortes_superiores_ocr(rutas):
+    """Recorta la parte superior (importe/fecha) y la agranda para el OCR.
+
+    El OCR de la página completa pierde el punto decimal de importes como
+    «S/ 300.00» y lo lee «30000». Al recortar y ampliar esa zona se lee bien.
+    """
+    salida = []
+    try:
+        from PIL import Image, ImageOps, ImageFilter, ImageEnhance
+        carpeta = tempfile.mkdtemp(prefix="ocr_recorte_")
+        for indice, ruta in enumerate(rutas):
+            try:
+                with Image.open(ruta) as original:
+                    original.load()
+                    imagen = ImageOps.exif_transpose(original).convert("L")
+                ancho, alto = imagen.size
+                recorte = imagen.crop((0, 0, ancho, max(1, int(alto * 0.58))))
+                recorte = ImageOps.autocontrast(recorte, cutoff=1)
+                escala = 3.0 if recorte.width < 1800 else 1.8
+                recorte = recorte.resize(
+                    (max(1, int(recorte.width * escala)),
+                     max(1, int(recorte.height * escala))), Image.LANCZOS)
+                recorte = recorte.filter(
+                    ImageFilter.UnsharpMask(radius=2, percent=200, threshold=2))
+                recorte = ImageEnhance.Contrast(recorte).enhance(1.4)
+                destino = os.path.join(carpeta, "recorte_%02d.png" % indice)
+                recorte.save(destino, "PNG")
+                salida.append(destino)
+            except Exception:
+                continue
+    except Exception as e:
+        print("Aviso - recortes para OCR:", e)
+    return salida
+
+
+def _unir_textos_ocr(primero, segundo):
+    """Une dos lecturas sin repetir líneas."""
+    vistos = set()
+    lineas = []
+    for bloque in (primero, segundo):
+        for linea in str(bloque or "").splitlines():
+            limpia = " ".join(linea.split())
+            if not limpia:
+                continue
+            clave = limpia.lower()
+            if clave in vistos:
+                continue
+            vistos.add(clave)
+            lineas.append(limpia)
+    return "\n".join(lineas)
+
+
 def ocr_paginas(rutas, idioma="Automático"):
     """Texto de cada imagen: {'ok', 'motor', 'idioma', 'resultados', 'error'}."""
     rutas = [str(r) for r in (rutas or []) if os.path.exists(str(r))]
@@ -1701,6 +1744,40 @@ def ocr_paginas(rutas, idioma="Automático"):
                 "error": res.get("error") or "El OCR no reconocio texto en la imagen."}
 
     resultado = _leer(rutas)
+    # 🔎 Si la lectura completa no trae un importe con decimales o una fecha,
+    #    se lee aparte la parte superior (importe/fecha) más ampliada. Así se
+    #    evita que «S/ 300.00» quede como «S/ 30000».
+    try:
+        import re as _re
+        _txt_completo = texto_de_resultados(resultado)
+        _patron_importe = r"S[/.]\s*\d[\d.,]*[.,]\d{2}"
+        _patron_fecha = (r"\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b|"
+                         r"\b\d{1,2}\s+(?:de\s+)?[A-Za-zÁÉÍÓÚÑáéíóúñ]{4,12}"
+                         r"\s+(?:de\s+|del\s+)?\d{4}\b")
+        _falta_importe = not _re.search(_patron_importe, _txt_completo, _re.IGNORECASE)
+        _falta_fecha = not _re.search(_patron_fecha, _txt_completo)
+        if _falta_importe or _falta_fecha:
+            _recortes = _recortes_superiores_ocr(rutas)
+            if _recortes:
+                _res_recorte = _leer(_recortes)
+                _txt_recorte = texto_de_resultados(_res_recorte)
+                _tiene_importe = bool(_re.search(_patron_importe, _txt_recorte, _re.IGNORECASE))
+                _tiene_fecha = bool(_re.search(_patron_fecha, _txt_recorte))
+                if _txt_recorte.strip() and (_tiene_importe or _tiene_fecha
+                                             or len(_txt_recorte) > len(_txt_completo)):
+                    resultado = {
+                        "ok": True,
+                        "motor": str(resultado.get("motor") or "Windows OCR") + " + recorte",
+                        "idioma": resultado.get("idioma", ""),
+                        "resultados": [{
+                            "ruta": (rutas[0] if rutas else ""),
+                            "texto": _unir_textos_ocr(_txt_recorte, _txt_completo),
+                        }],
+                        "error": "",
+                    }
+    except Exception as e_recorte:
+        print("Aviso - OCR del recorte superior:", e_recorte)
+
     # Si la mejora no funcionó, se conserva la lectura de la imagen original.
     try:
         if len(texto_de_resultados(resultado).strip()) < 40:

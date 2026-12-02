@@ -390,6 +390,9 @@ def guardar_categorias_gastos(cats):
             if isinstance(subs, str):
                 subs = [subs]
             limpias[principal] = [str(s).strip() for s in (subs or []) if str(s).strip()]
+        for principal in list(limpias):
+            if not limpias[principal]:
+                limpias[principal] = ["Varios"]
         cfg = leer_config_disco()
         cfg["categorias_gastos"] = limpias
         return bool(guardar_config_disco(cfg))
@@ -463,6 +466,18 @@ def abrir_gestion_categorias_gastos(parent=None, al_guardar=None):
         vals = tree.item(sel[0], "values")
         return vals[0], vals[1]
 
+    def _guardar_silencioso():
+        """💾 Guarda al instante: si cierran con la X, la categoría no se pierde."""
+        try:
+            guardar_categorias_gastos(cats)
+            if al_guardar:
+                try:
+                    al_guardar()   # refresca el combo del módulo que la abrió
+                except Exception as e:
+                    print(f"[Categorías de gastos] No se pudo refrescar: {e}")
+        except Exception as e:
+            print(f"[Categorías de gastos] No se pudo guardar: {e}")
+
     def _seguro(funcion):
         """Envuelve una acción para que cualquier error se muestre (antes se perdía)."""
         def envuelto(*args, **kwargs):
@@ -480,6 +495,7 @@ def abrir_gestion_categorias_gastos(parent=None, al_guardar=None):
             if nombre and nombre not in cats:
                 cats[nombre] = ["Varios"]
                 cargar_tree()
+                _guardar_silencioso()
 
     def add_sub():
         p, s = seleccion()
@@ -492,6 +508,7 @@ def abrir_gestion_categorias_gastos(parent=None, al_guardar=None):
             if nombre and nombre not in cats.get(p, []):
                 cats.setdefault(p, []).append(nombre)
                 cargar_tree()
+                _guardar_silencioso()
 
     def edit():
         p, s = seleccion()
@@ -507,6 +524,7 @@ def abrir_gestion_categorias_gastos(parent=None, al_guardar=None):
                     if s in lista:
                         lista[lista.index(s)] = nuevo
                     cargar_tree()
+                    _guardar_silencioso()
         else:
             nuevo = simpledialog.askstring("Editar principal", f"Editar '{p}':", parent=v, initialvalue=p)
             if nuevo:
@@ -514,6 +532,7 @@ def abrir_gestion_categorias_gastos(parent=None, al_guardar=None):
                 if nuevo and nuevo != p:
                     cats[nuevo] = cats.pop(p, [])
                     cargar_tree()
+                    _guardar_silencioso()
 
     def delete():
         p, s = seleccion()
@@ -526,10 +545,12 @@ def abrir_gestion_categorias_gastos(parent=None, al_guardar=None):
                 if s in lista:
                     lista.remove(s)
                 cargar_tree()
+                _guardar_silencioso()
         else:
             if messagebox.askyesno("Eliminar", f"¿Eliminar la principal '{p}' y todas sus categorías?", parent=v):
                 cats.pop(p, None)
                 cargar_tree()
+                _guardar_silencioso()
 
     def guardar():
         for p in list(cats.keys()):

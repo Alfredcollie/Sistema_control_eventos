@@ -7304,6 +7304,25 @@ class FacturasRecibidasTab:
             print("Aviso - categorías de gastos del Banco:", e)
         sistema = [str(c).strip() for c in (getattr(cache_sistema, "categorias_generales", []) or [])
                    if str(c).strip()]
+        # 🧾 Categorías ya usadas en facturas registradas: si el usuario escribió
+        #    una categoría nueva en el combo, debe seguir apareciendo al reabrir
+        #    el módulo aunque no esté en la lista configurada.
+        try:
+            conn_cat = conectar_db(silencioso=True)
+            if conn_cat:
+                try:
+                    with conn_cat.cursor() as cur_cat:
+                        cur_cat.execute(
+                            "SELECT DISTINCT categoria FROM facturas_recibidas "
+                            "WHERE categoria IS NOT NULL AND TRIM(categoria) <> ''")
+                        for (cat_usada,) in cur_cat.fetchall():
+                            cat_usada = str(cat_usada or "").strip()
+                            if cat_usada and cat_usada not in cats:
+                                cats.append(cat_usada)
+                finally:
+                    liberar_conexion(conn_cat)
+        except Exception as e_cat:
+            print("Aviso - categorías usadas en facturas:", e_cat)
         return list(dict.fromkeys(base_cats + cats + sistema))
 
     def cargar_categorias(self):

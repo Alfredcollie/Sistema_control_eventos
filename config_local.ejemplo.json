@@ -23,6 +23,7 @@
   "ultimo_factura": "F001-0",
   "ultimo_boleta": "B001-0",
   "ultimo_recibo": "E001-0",
+  "gemini_api_key": "",
   "usuario_sol": "",
   "clave_sol": "",
   "client_id_sire": "",

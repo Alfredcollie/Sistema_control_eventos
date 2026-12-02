@@ -20,6 +20,9 @@ SECRETOS = {
     "supabase_lic_password": "SUPABASE_LIC_PASSWORD",
     "url_api_fe": "NUBEFACT_URL",
     "token_api_fe": "NUBEFACT_TOKEN",
+    # 🤖 Lectura de comprobantes con IA (Google Gemini). Es opcional: si el
+    #    secreto no existe, el programa usa el OCR del sistema.
+    "gemini_api_key": "GEMINI_API_KEY",
 }
 
 

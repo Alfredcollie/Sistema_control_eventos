@@ -36,6 +36,14 @@ from decimal import Decimal, ROUND_HALF_UP
 from conexion import conectar_db, registrar_auditoria, liberar_conexion
 import tabla_universal as _tabla_universal
 
+# 🤖 Lectura de comprobantes con IA (Google Gemini). Si la librería no está
+#    instalada, el módulo sigue funcionando con el OCR del sistema.
+try:
+    import ia_gemini
+except Exception as _error_ia_gemini:  # pragma: no cover
+    ia_gemini = None
+    print("Aviso - IA Gemini no disponible:", _error_ia_gemini)
+
 # =========================================================
 # ⚠️ AVISO: cambio de fecha entre meses con/sin estado de cuenta
 # ---------------------------------------------------------
@@ -1980,6 +1988,21 @@ def _parecido_empresa(nombre_leido, nombre_empresa):
     parecido_palabras = encontradas / len(palabras)
     return max(parecido_texto, parecido_palabras)
 
+_CLIENTE_GENERICO = re.compile(
+    r"^(CLIENTES?\s*VARIOS?|CONSUMIDOR(?:ES)?\s*FINAL|PUBLICO\s+EN\s+GENERAL|"
+    r"P[UÚ]BLICO\s+EN\s+GENERAL|VARIOS|CF|SIN\s+NOMBRE|DOCUMENTO\s+SIN\s+NOMBRE)$",
+    re.IGNORECASE)
+
+
+def _es_cliente_generico(nombre):
+    """True para «Clientes Varios», «Consumidor Final», etc. (boletas sin nombre)."""
+    limpio = re.sub(r"[^A-Za-zÁÉÍÓÚÑÜáéíóúñü ]", " ", str(nombre or ""))
+    limpio = " ".join(limpio.split()).strip()
+    if not limpio:
+        return True
+    return bool(_CLIENTE_GENERICO.match(limpio))
+
+
 def validar_destinatario(datos, config=None, texto=""):
     """Comprueba que la factura esté a nombre de la empresa configurada.
 
@@ -2029,6 +2052,14 @@ def validar_destinatario(datos, config=None, texto=""):
                          f"La empresa configurada es RUC {ruc_empresa}"
                          + (f" — {nombre_empresa}" if nombre_empresa else "") + ".")
 
+    # 2.5) Las boletas suelen no traer el nombre/RUC de la empresa: se permiten
+    #      con un aviso (no se pueden rechazar por «Clientes Varios»).
+    tipo_doc = str(datos.get("tipo_documento") or "")
+    if (tipo_doc.startswith("Boleta") or tipo_doc.startswith("Ticket")) and not cliente_ruc:
+        if not cliente_nombre or _es_cliente_generico(cliente_nombre):
+            return "sin-datos", ("⚠️ La boleta no muestra el nombre/RUC de la empresa. "
+                                 "Se cargará igual: revise que sea una compra de la empresa.")
+
     # 3) Nombre del destinatario (con tolerancia a los errores del OCR)
     if nombre_empresa and cliente_nombre:
         # 🏢 Si el "destinatario" que leyó el OCR es en realidad el PROVEEDOR
@@ -2055,6 +2086,161 @@ def validar_destinatario(datos, config=None, texto=""):
 
     return "sin-datos", ("⚠️ No se pudo leer el destinatario (RUC o razón social) en la factura. "
                          "Verifique que esté a nombre de la empresa antes de guardarla.")
+
+def _ajustar_datos_ia(datos, config=None):
+    """Corrige lo leído por la IA antes de compararlo con la empresa configurada.
+
+    A veces la IA confunde el EMISOR con el RECEPTOR: si el RUC del "proveedor"
+    es el de nuestra propia empresa y el del "cliente" es otro, se intercambian.
+    """
+    datos = dict(datos or {})
+    cfg = config if isinstance(config, dict) else cargar_configuracion_regional()
+    ruc_empresa = re.sub(r"\D", "", str(cfg.get("ruc_empresa") or ""))
+    ruc_prov = re.sub(r"\D", "", str(datos.get("ruc") or ""))
+    ruc_cli = re.sub(r"\D", "", str(datos.get("cliente_ruc") or ""))
+    if ruc_empresa and ruc_prov == ruc_empresa and ruc_cli and ruc_cli != ruc_empresa:
+        datos["ruc"], datos["cliente_ruc"] = ruc_cli, ruc_prov
+        datos["proveedor"], datos["cliente_nombre"] = (
+            str(datos.get("cliente_nombre") or "").strip(),
+            str(datos.get("proveedor") or "").strip())
+        print("Aviso - IA: emisor y receptor venían cambiados; se corrigieron.")
+    return datos
+
+def _texto_lectura_ia(meta):
+    """Mensaje corto para indicar con qué modelo se leyó el comprobante."""
+    meta = meta or {}
+    modelo = str(meta.get("modelo") or "").strip()
+    if not meta.get("ok"):
+        return ""
+    return ("🤖 Leído con IA Gemini" + (" · " + modelo if modelo else ""))
+
+def _leer_pago_con_ia(ruta):
+    """Lee un comprobante de pago con Gemini (fecha, monto, N° de operación)."""
+    if ia_gemini is None:
+        return None
+    try:
+        resultado = ia_gemini.leer_comprobante_pago(ruta)
+    except Exception as e:
+        print("Aviso - comprobante de pago IA:", e)
+        return None
+    if resultado.get("ok") and resultado.get("datos"):
+        return resultado["datos"]
+    print("Aviso - comprobante de pago IA:", resultado.get("error"))
+    return None
+
+def _normalizar_nombre_persona(texto):
+    """Nombre en minúsculas, sin acentos, sin sufijos societarios ni signos."""
+    t = _sin_acentos_busqueda(texto)
+    t = re.sub(r"[^a-z0-9 ]+", " ", t)
+    for sufijo in ("eirl", "sac", "srl", "ltda", "sa", "cia", "sociedad",
+                   "empresa", "persona natural"):
+        t = re.sub(r"\b%s\b" % re.escape(sufijo), " ", t)
+    return " ".join(t.split())
+
+def _nombres_parecidos(a, b):
+    """Compara el proveedor de la factura con el beneficiario del voucher."""
+    na = _normalizar_nombre_persona(a)
+    nb = _normalizar_nombre_persona(b)
+    if not na or not nb:
+        return True
+    if na in nb or nb in na:
+        return True
+    ta = [t for t in na.split() if len(t) >= 3]
+    tb = [t for t in nb.split() if len(t) >= 3]
+    if not ta or not tb:
+        return True
+    comunes = set(ta) & set(tb)
+    if not comunes:
+        return False
+    return len(comunes) >= 2 or len(comunes) >= min(len(ta), len(tb))
+
+def _avisar_beneficiario_distinto(ventana, proveedor, beneficiario):
+    """Avisa si el comprobante está a nombre de otro proveedor."""
+    try:
+        if (str(proveedor or "").strip() and str(beneficiario or "").strip()
+                and not _nombres_parecidos(proveedor, beneficiario)):
+            messagebox.showwarning(
+                "Comprobante de otro proveedor",
+                "El comprobante es a nombre de:\n%s\n\n"
+                "La factura es de:\n%s\n\n"
+                "Revise si seleccionó la factura correcta antes de confirmar el pago."
+                % (str(beneficiario).strip(), str(proveedor).strip()),
+                parent=ventana)
+            return True
+    except Exception:
+        pass
+    return False
+
+def _nombre_tercero_valido(nombre):
+    """Nombre de una persona/empresa; descarta cuentas, bancos y números."""
+    t = " ".join(str(nombre or "").split()).strip()
+    if not t or "*" in t:
+        return ""
+    bajo = _sin_acentos_busqueda(t)
+    if any(p in bajo for p in ("corriente", "ahorro", "cuenta", "soles",
+                               "dolares", "visa", "mastercard", "bcp", "bbva",
+                               "interbank", "scotiabank", "banco")):
+        return ""
+    if re.fullmatch(r"[\d\W_]+", t):
+        return ""
+    return t
+
+def _marcar_pagado_por_tercero(ventana, proveedor, beneficiario, var_tercero=None,
+                               ent_tercero=None, activar=None, ordenante=None):
+    """Si el nombre del comprobante no es el de la factura, marca «Pagada por un tercero».
+
+    Usa el nombre que aparece en el voucher (beneficiario; si no, ordenante) y
+    avisa para que el usuario confirme o desmarque la casilla.
+    """
+    try:
+        prov = " ".join(str(proveedor or "").split()).strip()
+        if not prov:
+            return False
+        elegido = ""
+        origen = "beneficiario"
+        for etiqueta, nombre in (("beneficiario", beneficiario), ("ordenante", ordenante)):
+            nombre = _nombre_tercero_valido(nombre)
+            if nombre and not _nombres_parecidos(prov, nombre):
+                elegido = nombre
+                origen = etiqueta
+                break
+        if not elegido:
+            return False
+        if var_tercero is not None:
+            var_tercero.set(True)
+        if callable(activar):
+            try:
+                activar()      # habilita el campo del tercero
+            except Exception:
+                pass
+        if ent_tercero is not None:
+            try:
+                ent_tercero.configure(state="normal")
+            except Exception:
+                pass
+            try:
+                ent_tercero.delete(0, "end")
+                ent_tercero.insert(0, elegido)
+            except Exception:
+                pass
+        try:
+            intro = ("El comprobante fue pagado por:"
+                     if origen == "ordenante" else "El comprobante es a nombre de:")
+            messagebox.showwarning(
+                "Pago de un tercero",
+                "%s\n%s\n\n"
+                "La factura es de:\n%s\n\n"
+                "Se marcó la factura como PAGADA POR UN TERCERO con ese nombre.\n"
+                "Si no corresponde, desmarque la casilla.\n\n"
+                "Recuerde que un pago de tercero debe cubrir todo el saldo pendiente "
+                "y salir de una cuenta bancaria (no caja/efectivo)."
+                % (intro, elegido, prov),
+                parent=ventana)
+        except Exception:
+            pass
+        return True
+    except Exception:
+        return False
 
 def extraer_datos_de_texto(texto):
     """Saca los datos de una factura del texto (de un PDF o del OCR del escaneo).
@@ -3061,7 +3247,7 @@ def _texto_del_soporte(ruta):
     except Exception:
         return ""
 
-def asegurar_proveedor(nombre, ruc, usar_internet=True, timeout=10):
+def asegurar_proveedor(nombre, ruc, usar_internet=True, timeout=10, reintentos=3):
     """Deja registrado al proveedor (creándolo si hace falta) y devuelve sus datos.
 
     Orden de trabajo:
@@ -3107,7 +3293,8 @@ def asegurar_proveedor(nombre, ruc, usar_internet=True, timeout=10):
                           "direccion_fiscal": direccion_db, "ubicacion": ubicacion_db})
             # Solo se consulta SUNAT si a la ficha le falta información
             falta_algo = not (direccion_db and ubicacion_db)
-            de_sunat = datos_proveedor_desde_ruc(ruc, timeout=timeout) if (usar_internet and ruc and falta_algo) else None
+            de_sunat = (datos_proveedor_desde_ruc(ruc, timeout=timeout, reintentos=reintentos)
+                        if (usar_internet and ruc and falta_algo) else None)
             cambios = {}
             if de_sunat:
                 if not direccion_db and de_sunat.get("direccion_fiscal"):
@@ -3133,7 +3320,7 @@ def asegurar_proveedor(nombre, ruc, usar_internet=True, timeout=10):
 
         # No existe: se crea con los datos de SUNAT (si se pudieron traer)
         if de_sunat is None and usar_internet and ruc:
-            de_sunat = datos_proveedor_desde_ruc(ruc, timeout=timeout)
+            de_sunat = datos_proveedor_desde_ruc(ruc, timeout=timeout, reintentos=reintentos)
         if de_sunat and (de_sunat.get("nombre") or nombre):
             datos.update({"nombre": de_sunat.get("nombre") or nombre,
                           "direccion_fiscal": de_sunat.get("direccion_fiscal", ""),
@@ -3219,13 +3406,13 @@ def crear_proveedor_si_no_existe(nombre, ruc, usar_internet=True):
     estado, _datos = asegurar_proveedor(nombre, ruc, usar_internet=usar_internet)
     return estado
 
-def datos_proveedor_desde_ruc(ruc, timeout=10):
+def datos_proveedor_desde_ruc(ruc, timeout=10, reintentos=3):
     """Datos completos del proveedor traídos de SUNAT por internet (o None)."""
     try:
         from proveedores import consultar_ruc_en_internet
     except Exception:
         return None
-    return consultar_ruc_en_internet(ruc, timeout=timeout)
+    return consultar_ruc_en_internet(ruc, timeout=timeout, reintentos=reintentos)
 
 def facturas_que_cancela(archivo_ruta="", numero_operacion=""):
     """Facturas canceladas por el MISMO comprobante o el mismo N° de operación."""
@@ -4267,6 +4454,92 @@ class FacturasRecibidasTab:
             self.tabla.move(item, "", index)
 
     # =========================================================
+    # 🤖 LECTURA DEL COMPROBANTE CON IA (GOOGLE GEMINI)
+    # ---------------------------------------------------------
+    # Sirve para las tres entradas: foto del teléfono, archivo PDF y
+    # multifuncional. Si la IA no está disponible o falla, se usa el OCR del
+    # sistema (el flujo anterior) sin perder nada.
+    # =========================================================
+    def _leer_comprobante_ia(self, ruta, texto_ocr=""):
+        """Devuelve (datos, meta). datos=None si la IA no pudo leer."""
+        if ia_gemini is None:
+            return None, {"ok": False, "error": "El módulo de IA (ia_gemini.py) no está instalado."}
+        try:
+            resultado = ia_gemini.leer_comprobante(ruta, texto_ocr=texto_ocr)
+        except Exception as e:
+            print("Aviso - lectura con IA Gemini:", e)
+            return None, {"ok": False, "error": str(e)}
+        if resultado.get("ok") and resultado.get("datos"):
+            return _ajustar_datos_ia(resultado["datos"]), resultado
+        return None, resultado
+
+    def _asegurar_proveedor_ia(self, datos):
+        """Registra al proveedor leído (si no existe) y usa el nombre de SUNAT."""
+        datos = _ajustar_datos_ia(datos)
+        nombre = str(datos.get("proveedor") or "").strip()
+        ruc = re.sub(r"\D", "", str(datos.get("ruc") or ""))
+        if not nombre and not ruc:
+            return datos
+        try:
+            # ⚡ SUNAT con espera corta: si no responde en unos segundos, se crea
+            #    con el nombre leído por la IA y la ficha se completa al guardar.
+            estado, info = asegurar_proveedor(nombre, ruc, timeout=4, reintentos=1)
+        except Exception as e:
+            print("Aviso - proveedor leído con IA:", e)
+            return datos
+        self._estado_proveedor_ia = estado
+        if info:
+            datos["proveedor"] = str(info.get("nombre") or nombre).strip()
+            datos["ruc"] = re.sub(r"\D", "", str(info.get("ruc") or ruc))
+            datos["direccion_fiscal"] = info.get("direccion_fiscal", "")
+            datos["ubicacion"] = info.get("ubicacion", "")
+        return datos
+
+    def _aplicar_lectura_ia(self, ruta, datos, meta=None):
+        """Valida que sea de la empresa, registra el proveedor y llena el formulario.
+
+        Devuelve True si los datos quedaron cargados en el formulario.
+        """
+        datos = _ajustar_datos_ia(dict(datos or {}))
+        if datos.get("no_soportado"):
+            messagebox.showerror(
+                "Documento no soportado",
+                datos.get("motivo_no_soportado") or "Este documento no se registra como factura.",
+                parent=ventana_para_mensaje(getattr(self, "main_root", None)))
+            return False
+        estado, mensaje = validar_destinatario(datos, None, "")
+        self._escaneo_actual = {
+            "ok": True, "pdf": ruta, "texto": "", "ia": True,
+            "datos_ia": datos,
+            "ocr": {"motor": "IA Gemini (%s)" % str((meta or {}).get("modelo") or "")},
+        }
+        if estado == "ajeno":
+            messagebox.showerror(
+                "Factura de otra empresa",
+                mensaje + "\n\nNo se creó el proveedor ni se cargó el formulario.",
+                parent=ventana_para_mensaje(getattr(self, "main_root", None)))
+            return False
+        if estado == "dudoso":
+            # Se pregunta primero; el proveedor se registra solo si el usuario confirma.
+            if not self.aplicar_datos_escaneo(datos):
+                return False
+            datos = self._asegurar_proveedor_ia(datos)
+            try:
+                self.al_seleccionar_proveedor()
+            except Exception:
+                pass
+        else:
+            datos = self._asegurar_proveedor_ia(datos)
+            if not self.aplicar_datos_escaneo(datos):
+                return False
+        self.ruta_archivo_temp = ruta
+        try:
+            self.btn_archivo.configure(text="✅ PDF leído con IA (Gemini)", fg_color="#27ae60")
+        except Exception:
+            pass
+        return True
+
+    # =========================================================
     # 🖨️ ESCANEAR LA FACTURA CON LA MULTIFUNCIONAL + OCR
     # =========================================================
     def escanear_factura_ocr(self):
@@ -4302,6 +4575,10 @@ class FacturasRecibidasTab:
         barra.start()
         ctk.CTkLabel(v_prog, text="Esto puede tardar unos segundos.", font=("Arial", 9, "italic"),
                      text_color="gray").pack(pady=(4, 0))
+        try:
+            v_prog._inicio_aviso = time.time()   # para que no desaparezca de golpe
+        except Exception:
+            pass
 
         threading.Thread(target=self._worker_escanear, args=(config, v_prog), daemon=True).start()
 
@@ -4326,6 +4603,10 @@ class FacturasRecibidasTab:
             barra.start()
             ctk.CTkLabel(ventana, text="Esto puede tardar unos segundos.",
                          font=("Arial", 9, "italic"), text_color="gray").pack()
+            try:
+                ventana._inicio_aviso = time.time()
+            except Exception:
+                pass
             return ventana
         except Exception:
             return None
@@ -4381,29 +4662,66 @@ class FacturasRecibidasTab:
         return "Compras · factura de compra"
 
     def _worker_escanear(self, config, v_prog, paginas_previas=None, imagenes=None):
+        _t0 = time.time()
         try:
             import escaner
-            resultado = escaner.procesar_factura(config, paginas_previas=paginas_previas,
+            # ⚡ Si la IA está configurada, no se hace el OCR pesado del sistema:
+            #    la IA lee el PDF. Si falla, más abajo se hace el OCR de respaldo.
+            config_scan = dict(config or {})
+            try:
+                if ia_gemini is not None and ia_gemini.obtener_clave(config_scan)[0]:
+                    config_scan["escaner_ocr"] = "No"
+            except Exception:
+                pass
+            resultado = escaner.procesar_factura(config_scan, paginas_previas=paginas_previas,
                                               imagenes=imagenes)
-            # 🧠 Mejor lectura: se rehace el OCR por POSICIONES (el del módulo escaner
-            #    aplasta todo en una sola línea y pierde los rótulos del comprobante).
+            _registrar_escaner("⏱️ Escaneo/PDF listo: %.1fs" % (time.time() - _t0))
+            # 🤖 1) Se intenta la lectura con IA (Gemini). Es la que entiende el
+            #    comprobante completo: tipo, N°, fecha, RUC, proveedor, total, etc.
             if resultado.get("ok") and resultado.get("pdf"):
-                try:
-                    texto_mejor = leer_ocr_windows(resultado["pdf"])
-                    if texto_mejor and texto_mejor.strip():
-                        resultado["texto"] = texto_mejor
-                        resultado["ocr"] = {"motor": "Windows OCR (por posiciones)"}
-                except Exception as e_ocr_mejor:
-                    print("Aviso - OCR por posiciones:", e_ocr_mejor)
+                _t_ia = time.time()
+                datos_ia, meta_ia = self._leer_comprobante_ia(
+                    resultado["pdf"], texto_ocr=resultado.get("texto", ""))
+                resultado["ia_segundos"] = round(max(0.0, time.time() - _t_ia), 1)
+                _registrar_escaner("⏱️ IA Gemini: %.1fs · modelo=%s · ok=%s"
+                                   % (resultado["ia_segundos"],
+                                      str((meta_ia or {}).get("modelo") or "-"),
+                                      bool(datos_ia)))
+                if datos_ia and datos_ia.get("no_soportado"):
+                    resultado["aviso"] = datos_ia.get("motivo_no_soportado") or ""
+                    resultado["no_soportado"] = True
+                    resultado["ia"] = meta_ia
+                elif datos_ia:
+                    resultado["datos_ia"] = datos_ia
+                    resultado["ia"] = meta_ia
+                    resultado["ocr"] = {"motor": "IA Gemini (%s)"
+                                        % str((meta_ia or {}).get("modelo") or "")}
+                    if (meta_ia or {}).get("incompleto"):
+                        resultado["aviso"] = ((resultado.get("aviso", "") + " ").strip()
+                                              + "La IA no pudo leer todos los datos: "
+                                                "revise el N° de documento y los montos.")
+                else:
+                    print("Aviso - IA Gemini:", (meta_ia or {}).get("error"))
+                    # 🧠 Respaldo: si el OCR del escáner no dejó texto, se rehace
+                    #    por POSICIONES (el OCR aplasta todo en una línea y pierde
+                    #    los rótulos del comprobante).
+                    if not str(resultado.get("texto") or "").strip():
+                        try:
+                            texto_mejor = leer_ocr_windows(resultado["pdf"])
+                            if texto_mejor and texto_mejor.strip():
+                                resultado["texto"] = texto_mejor
+                                resultado["ocr"] = {"motor": "Windows OCR (por posiciones)"}
+                        except Exception as e_ocr_mejor:
+                            print("Aviso - OCR por posiciones:", e_ocr_mejor)
         except Exception as e:
             resultado = {"ok": False, "error": str(e), "paginas": [], "pdf": "", "texto": "", "ocr": {}}
 
         # 🏢 Lo PRIMERO: el RUC del proveedor -> se registra con toda su información
         # (razón social, dirección y ubicación traídas de SUNAT por internet).
         # Y de paso se controla que el comprobante no esté ya registrado.
-        if resultado.get("ok"):
+        if resultado.get("ok") and not resultado.get("no_soportado"):
             try:
-                datos_txt = extraer_datos_de_texto(resultado.get("texto", ""))
+                datos_txt = resultado.get("datos_ia") or extraer_datos_de_texto(resultado.get("texto", ""))
                 nombre_prov = str(datos_txt.get("proveedor") or "").strip()
                 ruc_prov = re.sub(r"\D", "", str(datos_txt.get("ruc") or ""))
                 # 🚫 ¿La factura está a nombre de OTRA empresa? Entonces no se registra
@@ -4421,7 +4739,10 @@ class FacturasRecibidasTab:
                                               "datos": {"nombre": nombre_prov, "ruc": ruc_prov,
                                                         "direccion_fiscal": "", "ubicacion": ""}}
                 elif nombre_prov or ruc_prov:
-                    estado_prov, datos_prov = asegurar_proveedor(nombre_prov, ruc_prov)
+                    # ⚡ Espera corta en SUNAT para no retrasar el resultado del
+                    #    escaneo; la ficha se completa después, al guardar.
+                    estado_prov, datos_prov = asegurar_proveedor(
+                        nombre_prov, ruc_prov, timeout=4, reintentos=1)
                     resultado["proveedor"] = {"estado": estado_prov, "datos": datos_prov}
                 else:
                     resultado["proveedor"] = {"estado": "sin-datos",
@@ -4432,6 +4753,9 @@ class FacturasRecibidasTab:
             except Exception as e_prov:
                 resultado["proveedor"] = {"estado": "error", "datos": {}}
                 resultado["aviso"] = (resultado.get("aviso", "") + f" (proveedor: {e_prov})").strip()
+
+        resultado["segundos_total"] = round(max(0.0, time.time() - _t0), 1)
+        _registrar_escaner("⏱️ Total hasta la revisión: %.1fs" % resultado["segundos_total"])
 
         def abrir_revision():
             try:
@@ -4461,8 +4785,13 @@ class FacturasRecibidasTab:
         """Ventana con lo escaneado: campos detectados, texto OCR y el PDF adjunto."""
         try:
             if v_prog is not None and v_prog.winfo_exists():
-                v_prog.grab_release()
-                v_prog.destroy()
+                try:
+                    v_prog.grab_release()
+                except Exception:
+                    pass
+                # Se mantiene visible un mínimo para que el mensaje no sea un
+                # parpadeo cuando el análisis termina muy rápido.
+                self._cerrar_aviso(v_prog, minimo=1.0)
         except Exception:
             pass
 
@@ -4476,13 +4805,14 @@ class FacturasRecibidasTab:
 
         self._escaneo_actual = resultado
         config = cargar_configuracion_regional()
-        datos = extraer_datos_de_texto(resultado.get("texto", ""))
+        es_ia = bool(resultado.get("datos_ia"))
+        datos = resultado.get("datos_ia") or extraer_datos_de_texto(resultado.get("texto", ""))
         estado_destino, mensaje_destino = validar_destinatario(datos, config, resultado.get("texto", ""))
 
         ventana = reutilizar
         if ventana is None:
             ventana = ctk.CTkToplevel(self.main_root)
-            ventana.title("🖨️ Factura escaneada (OCR)")
+            ventana.title("🤖 Factura leída con IA" if es_ia else "🖨️ Factura escaneada (OCR)")
             ventana.transient(self.main_root)
         for hijo in ventana.winfo_children():
             hijo.destroy()
@@ -4513,10 +4843,15 @@ class FacturasRecibidasTab:
         except Exception:
             pass
 
-        ctk.CTkLabel(cuerpo, text="🖨️ FACTURA ESCANEADA — REVISAR ANTES DE GUARDAR",
+        ctk.CTkLabel(cuerpo,
+                     text=("🤖 FACTURA LEÍDA CON IA (GEMINI) — REVISAR ANTES DE GUARDAR" if es_ia
+                           else "🖨️ FACTURA ESCANEADA — REVISAR ANTES DE GUARDAR"),
                      font=("Arial", 14, "bold"), text_color="#1f538d").pack(pady=(12, 2))
+        _seg = resultado.get("segundos_total") or resultado.get("ia_segundos")
+        _seg_txt = ("   ·   %.1f s" % float(_seg)) if _seg else ""
         info = (f"Páginas: {len(resultado.get('paginas') or [])}   ·   "
-                f"Escáner: {resultado.get('escaner') or 'el configurado'}")
+                f"{'Motor: IA Gemini (' + str((resultado.get('ia') or {}).get('modelo') or '') + ')' if es_ia else 'Escáner: ' + str(resultado.get('escaner') or 'el configurado')}"
+                + _seg_txt)
         ctk.CTkLabel(cuerpo, text=info, font=("Arial", 10), text_color="gray").pack()
         if resultado.get("aviso"):
             ctk.CTkLabel(cuerpo, text="⚠️ " + str(resultado["aviso"]), font=("Arial", 10, "bold"),
@@ -4571,7 +4906,9 @@ class FacturasRecibidasTab:
         f_datos = ctk.CTkFrame(cuerpo, fg_color="#f8f9fa", corner_radius=8,
                                border_width=1, border_color="#e0e0e0")
         f_datos.pack(fill="x", padx=14, pady=8)
-        ctk.CTkLabel(f_datos, text="🔎 Datos detectados por el OCR", font=("Arial", 12, "bold"),
+        ctk.CTkLabel(f_datos, text=("🔎 Datos detectados por IA (Gemini)" if es_ia
+                                    else "🔎 Datos detectados por el OCR"),
+                     font=("Arial", 12, "bold"),
                      text_color="#1f538d").pack(anchor="w", padx=12, pady=(8, 4))
         # Si no se pudo leer/consultar la razón social, se puede escribir aquí antes de aplicar
         f_nombre = ctk.CTkFrame(cuerpo, fg_color="transparent")
@@ -4646,7 +4983,7 @@ class FacturasRecibidasTab:
                     pass
             estado_prov = (resultado.get("proveedor") or {}).get("estado", "")
             nombre_final = ent_prov_nombre.get().strip() or datos.get("proveedor", "")
-            if estado_prov in ("", "sin-datos", "error", "sin-conexion") and estado_destino != "ajeno" and nombre_final:
+            if estado_prov in ("", "sin-datos", "dudoso", "error", "sin-conexion") and estado_destino != "ajeno" and nombre_final:
                 # Se registra con la razón social que quedó en la ventana
                 # (SUNAT ya no se vuelve a consultar para no demorar el escaneo).
                 estado_nuevo, datos_finales = asegurar_proveedor(nombre_final, datos.get("ruc", ""),
@@ -4707,7 +5044,10 @@ class FacturasRecibidasTab:
         btn_aplicar = ctk.CTkButton(f_botones, text="✅ Aplicar al formulario", height=36, font=("Arial", 12, "bold"),
                                     fg_color="#27ae60", hover_color="#1e8449", command=aplicar)
         btn_aplicar.pack(side="left", fill="x", expand=True, padx=(0, 4))
-        if estado_destino == "dudoso":
+        if resultado.get("no_soportado"):
+            btn_aplicar.configure(state="disabled", fg_color="#95a5a6",
+                                  text="🚫 Documento no soportado")
+        elif estado_destino == "dudoso":
             # ⚠️ El OCR no pudo confirmar el destinatario: se permite continuar,
             #    pero se avisa para que el usuario lo revise.
             try:
@@ -4741,11 +5081,18 @@ class FacturasRecibidasTab:
                       ).pack(side="left", padx=(4, 0))
 
         # 📝 El texto del OCR ocupa el espacio que queda entre las fichas y los botones
-        ctk.CTkLabel(ventana, text="📝 Texto leído del escaneo (para revisar o copiar)",
+        ctk.CTkLabel(ventana, text=("📝 Texto leído del escaneo (para revisar o copiar)" if not es_ia
+                                    else "📝 Lectura con IA (texto de referencia)"),
                      font=("Arial", 11, "bold")).pack(anchor="w", padx=16)
         caja_texto = ctk.CTkTextbox(ventana, height=110, font=("Consolas", 10))
         caja_texto.pack(fill="both", expand=True, padx=14, pady=(2, 6))
-        caja_texto.insert("1.0", resultado.get("texto") or "(el OCR no encontró texto: complete los datos a mano)")
+        _texto_caja = resultado.get("texto") or ""
+        if not _texto_caja and es_ia:
+            _modelo = str((resultado.get("ia") or {}).get("modelo") or "")
+            _texto_caja = ("Los datos se extrajeron con IA Gemini" + (" (" + _modelo + ")" if _modelo else "")
+                           + ".\nNo se generó texto OCR: revise las fichas de arriba y pulse "
+                             "«Aplicar al formulario».")
+        caja_texto.insert("1.0", _texto_caja or "(el OCR no encontró texto: complete los datos a mano)")
 
         # La ventana se ajusta y se centra en la pantalla para que NUNCA se corte
         # la barra de botones (ni por tamaño ni por quedar fuera del escritorio).
@@ -4828,7 +5175,7 @@ class FacturasRecibidasTab:
         Si el proveedor no está registrado, se agrega automáticamente a Proveedores.
         """
         if not datos:
-            return
+            return False
         # 🏢 ¿Está a nombre de la empresa configurada?
         estado_destino, mensaje_destino = validar_destinatario(datos, None, (self._escaneo_actual or {}).get("texto", ""))
         self._destino_escaneo = estado_destino
@@ -4837,10 +5184,11 @@ class FacturasRecibidasTab:
                     "Destinatario dudoso",
                     mensaje_destino + "\n\n¿Está seguro de que la factura es de nuestra empresa?",
                     parent=ventana_para_mensaje(getattr(self, "main_root", None))):
-                return
+                return False
         if estado_destino == "ajeno":
-            return messagebox.showerror("Factura de otra empresa", mensaje_destino +
-                                        "\n\nNo se cargó nada en el formulario.", parent=ventana_para_mensaje(getattr(self, "main_root", None)))
+            messagebox.showerror("Factura de otra empresa", mensaje_destino +
+                                 "\n\nNo se cargó nada en el formulario.", parent=ventana_para_mensaje(getattr(self, "main_root", None)))
+            return False
         try:
             self.bloquear_autocompletado_ruc = True
             self._limpiar_montos_carga()
@@ -4885,9 +5233,12 @@ class FacturasRecibidasTab:
                 print("Aviso - monto del comprobante:", e_monto)
 
             # 🏷️ Si el OCR trae un rótulo fuerte («TOTAL A PAGAR», «MONTO TOTAL»),
-            #    ese importe manda sobre cualquier número suelto.
-            _total_scan = _total_factura_impreso(
-                str((getattr(self, "_escaneo_actual", {}) or {}).get("texto", "") or ""))
+            #    ese importe manda sobre cualquier número suelto. Con IA no se
+            #    aplica: el total lo dio la lectura del propio comprobante.
+            _escaneo = getattr(self, "_escaneo_actual", {}) or {}
+            _total_scan = 0.0
+            if not _escaneo.get("ia"):
+                _total_scan = _total_factura_impreso(str(_escaneo.get("texto", "") or ""))
             if _total_scan > 0:
                 monto_total = _total_scan
                 if base_leida >= monto_total - 0.01:
@@ -4919,7 +5270,9 @@ class FacturasRecibidasTab:
             if resultado.get("pdf") and os.path.exists(resultado["pdf"]):
                 self.ruta_archivo_temp = resultado["pdf"]
                 try:
-                    self.btn_archivo.configure(text="✅ PDF Escaneado (OCR)", fg_color="#28a745")
+                    self.btn_archivo.configure(
+                        text=("✅ PDF leído con IA" if resultado.get("ia") else "✅ PDF Escaneado (OCR)"),
+                        fg_color="#28a745")
                 except Exception:
                     pass
             self.actualizar_totales()
@@ -4930,7 +5283,7 @@ class FacturasRecibidasTab:
             # 🏢 El proveedor ya quedó registrado al escanear (con los datos de SUNAT).
             # Solo si el escaneo es anterior a esta mejora se crea aquí.
             estado_prov = (getattr(self, "_escaneo_actual", {}) or {}).get("proveedor", {}).get("estado", "")
-            if (estado_prov in ("", "sin-datos", "dudoso", "error", "sin-conexion")
+            if (not resultado.get("ia") and estado_prov in ("", "sin-datos", "dudoso", "error", "sin-conexion")
                     and (datos.get("proveedor") or datos.get("ruc"))):
                 try:
                     estado_prov, _datos_prov = asegurar_proveedor(
@@ -4943,16 +5296,15 @@ class FacturasRecibidasTab:
                 messagebox.showwarning("Destinatario", mensaje_destino, parent=ventana_para_mensaje(getattr(self, "main_root", None)))
             elif estado_destino == "sin-configurar":
                 messagebox.showwarning("Destinatario", mensaje_destino, parent=ventana_para_mensaje(getattr(self, "main_root", None)))
+            return True
         except Exception as e:
             messagebox.showerror("Error", f"No se pudieron aplicar los datos:\n{e}", parent=ventana_para_mensaje(getattr(self, "main_root", None)))
+            return False
         finally:
             self.bloquear_autocompletado_ruc = False
 
     def autocompletar_desde_pdf(self):
-        if pdfplumber is None:
-            messagebox.showerror("Librería faltante", "No se encontró 'pdfplumber'. Ejecuta: pip install pdfplumber", parent=ventana_para_mensaje(getattr(self, "main_root", None)))
-            return
-            
+        # 📄 pdfplumber solo se usa en el respaldo OCR: la lectura con IA no lo necesita.
         ruta = filedialog.askopenfilename(
             title="Seleccionar factura (PDF o foto)",
             filetypes=[("Documentos", "*.pdf *.png *.jpg *.jpeg"),
@@ -4964,6 +5316,68 @@ class FacturasRecibidasTab:
         try:
             self.bloquear_autocompletado_ruc = True
             self._limpiar_montos_carga()
+            # 🤖 1) Lectura con IA (Gemini). Si funciona, no se hace el OCR pesado.
+            if ia_gemini is not None:
+                datos_ia, meta_ia = None, {}
+                aviso_ia = self._aviso_procesando(
+                    "🤖 Leyendo el documento con IA (Gemini)... espere, no cierre la ventana.")
+                try:
+                    _t_ia = time.time()
+                    datos_ia, meta_ia = self._leer_comprobante_ia(ruta)
+                    _registrar_escaner("⏱️ PDF con IA: %.1fs · modelo=%s · ok=%s"
+                                       % (time.time() - _t_ia,
+                                          str((meta_ia or {}).get("modelo") or "-"),
+                                          bool(datos_ia)))
+                finally:
+                    try:
+                        self._cerrar_aviso(aviso_ia, minimo=1.5)
+                    except Exception:
+                        pass
+                if datos_ia:
+                    aplicado = self._aplicar_lectura_ia(ruta, datos_ia, meta_ia)
+                    self.bloquear_autocompletado_ruc = False
+                    if aplicado:
+                        _detalle = _texto_lectura_ia(meta_ia)
+                        try:
+                            if (meta_ia or {}).get("segundos"):
+                                _detalle += "\nTiempo de lectura: %.1f s" % float(meta_ia["segundos"])
+                        except Exception:
+                            pass
+                        if datos_ia.get("proveedor"):
+                            _detalle += "\nProveedor: " + str(datos_ia.get("proveedor"))
+                        if datos_ia.get("total"):
+                            _detalle += "\nTotal: " + formatear_moneda(datos_ia.get("total"))
+                        if (meta_ia or {}).get("incompleto"):
+                            _detalle += ("\n⚠️ La IA no pudo leer todos los datos: "
+                                         "revise el N° de documento y los montos.")
+                        messagebox.showinfo(
+                            "Extracción Inteligente",
+                            "Datos cargados en el formulario.\n\n" + _detalle +
+                            "\n\nRevise los datos y pulse «Registrar Documento».",
+                            parent=ventana_para_mensaje(getattr(self, "main_root", None)))
+                    return
+                print("Aviso - IA Gemini:", (meta_ia or {}).get("error"))
+                if (meta_ia or {}).get("clave_configurada"):
+                    # La clave está puesta pero Google no respondió (sin internet,
+                    # modelo no disponible, etc.): se avisa UNA vez y se sigue con OCR.
+                    if not getattr(self, "_aviso_fallo_ia", False):
+                        self._aviso_fallo_ia = True
+                        messagebox.showwarning(
+                            "IA no disponible",
+                            "No se pudo leer con IA Gemini:\n\n%s\n\n"
+                            "Se usará el OCR del sistema." % str((meta_ia or {}).get("error") or "")[:300],
+                            parent=ventana_para_mensaje(getattr(self, "main_root", None)))
+                else:
+                    messagebox.showwarning(
+                        "IA sin configurar",
+                        "No hay una clave GEMINI_API_KEY configurada.\n\n"
+                        "Se usará el OCR del sistema. Para leer las facturas con IA, "
+                        "agréguela en Ajustes → Configuración General → sección IA.",
+                        parent=ventana_para_mensaje(getattr(self, "main_root", None)))
+            if pdfplumber is None:
+                self.bloquear_autocompletado_ruc = False
+                messagebox.showerror("Librería faltante", "No se encontró 'pdfplumber'. Ejecuta: pip install pdfplumber", parent=ventana_para_mensaje(getattr(self, "main_root", None)))
+                return
             try:
                 if hasattr(self, "btn_auto_pdf"):
                     self.btn_auto_pdf.configure(text="⏳ Analizando OCR... espere")
@@ -6456,6 +6870,40 @@ class FacturasRecibidasTab:
         except Exception:
             return None
 
+    def _aviso_procesando_diferido(self, mensaje, retraso_ms=700):
+        """Muestra el aviso SOLO si la operación tarda; evita el 'flash'.
+
+        Devuelve una función para cerrarlo. Si la lectura termina antes del
+        retraso, la ventana nunca llega a mostrarse (no hay parpadeo).
+        """
+        estado = {"ventana": None, "cancelado": False}
+
+        def crear():
+            if estado["cancelado"]:
+                return
+            try:
+                if not self.main_root.winfo_exists():
+                    return
+            except Exception:
+                pass
+            estado["ventana"] = self._aviso_procesando(mensaje)
+
+        try:
+            self.main_root.after(max(0, int(retraso_ms)), crear)
+        except Exception:
+            estado["ventana"] = self._aviso_procesando(mensaje)
+
+        def cerrar():
+            estado["cancelado"] = True
+            ventana = estado["ventana"]
+            if ventana is not None:
+                try:
+                    self._cerrar_aviso(ventana, minimo=0.6)
+                except Exception:
+                    pass
+
+        return cerrar
+
     def _cerrar_aviso(self, ventana, minimo=1.2):
         """Cierra la ventana de 'procesando...' dejandola visible al menos 'minimo' segundos."""
         try:
@@ -6474,8 +6922,14 @@ class FacturasRecibidasTab:
                 ventana._parent_cursor.configure(cursor="")
             except Exception:
                 pass
-            ventana.grab_release()
-            ventana.destroy()
+            try:
+                ventana.grab_release()
+            except Exception:
+                pass
+            try:
+                ventana.destroy()
+            except Exception:
+                pass
         except Exception:
             pass
 
@@ -8897,7 +9351,13 @@ class FacturasRecibidasTab:
         _calc()
 
         def _leer_datos_ocr(ruta_pdf):
-            """Texto y datos detectados en el PDF escaneado ('' si no se pudo leer)."""
+            """Datos del PDF/foto: primero IA (Gemini); si falla, OCR del sistema."""
+            if ia_gemini is not None:
+                datos_ia, meta_ia = self._leer_comprobante_ia(ruta_pdf)
+                if datos_ia:
+                    datos_ia["_meta_ia"] = meta_ia
+                    return datos_ia, ""
+                print("Aviso - IA Gemini (editor):", (meta_ia or {}).get("error"))
             try:
                 texto = leer_ocr_windows(ruta_pdf)
             except Exception as e_ocr:
@@ -8920,7 +9380,12 @@ class FacturasRecibidasTab:
                 pass
 
         def _aplicar_datos_ocr(datos):
-            """Vuelca en el formulario lo leído por el OCR (el usuario puede corregirlo)."""
+            """Vuelca en el formulario lo leído (el usuario puede corregirlo)."""
+            # 🏢 Si el proveedor no existe, se registra automáticamente (SUNAT).
+            try:
+                datos = self._asegurar_proveedor_ia(dict(datos or {}))
+            except Exception as e_prov:
+                print("Aviso - proveedor del editor:", e_prov)
             tipo = str(datos.get("tipo") or datos.get("tipo_documento") or "").strip()
             if tipo:
                 try:
@@ -8960,25 +9425,33 @@ class FacturasRecibidasTab:
             except Exception:
                 igv_leido = 0.0
             tipo_doc = tipo or c_tipo.get()
+            try:
+                recargo_leido = float(datos.get("recargo") or 0)
+            except Exception:
+                recargo_leido = 0.0
             if total <= 0 and subtotal_leido > 0:
                 if _documento_con_igv(tipo_doc):
                     tasa = 0.105 if "10.5%" in tipo_doc else 0.18
-                    total = subtotal_leido * (1.0 + tasa)
+                    total = subtotal_leido * (1.0 + tasa) + recargo_leido
                 else:
                     total = subtotal_leido
             if total > 0:
                 if (subtotal_leido > 0 and igv_leido > 0
-                        and abs(subtotal_leido + igv_leido - total) <= 0.10):
+                        and abs(subtotal_leido + igv_leido + recargo_leido - total) <= 0.10):
                     base, igv = subtotal_leido, igv_leido
                 elif _documento_con_igv(tipo_doc):
                     tasa = 0.105 if "10.5%" in tipo_doc else 0.18
-                    base = total / (1.0 + tasa)
-                    igv = total - base
+                    base = (total - recargo_leido) / (1.0 + tasa)
+                    igv = total - base - recargo_leido
                 else:
-                    base, igv = total, 0.0
+                    base, igv = total - recargo_leido, 0.0
                 _poner_campo(e_sub, formatear_numero_entrada(base))
                 _poner_campo(e_imp, formatear_numero_entrada(igv))
                 _poner_campo(e_tot, formatear_numero_entrada(total))
+                try:
+                    _poner_campo(e_rec, formatear_numero_entrada(recargo_leido))
+                except Exception:
+                    pass
             _al_elegir_proveedor()
             _calc()
 
@@ -8990,6 +9463,23 @@ class FacturasRecibidasTab:
                     "No se pudieron leer datos del documento.\n\n"
                     "El archivo quedó adjunto; complete el formulario a mano.",
                     parent=v)
+            if datos_ocr.get("no_soportado"):
+                return messagebox.showerror(
+                    "Documento no soportado",
+                    datos_ocr.get("motivo_no_soportado") or "Este documento no se registra como factura.",
+                    parent=v)
+            # 🏢 Solo se aceptan comprobantes a nombre de la empresa configurada.
+            estado_dest, mensaje_dest = validar_destinatario(datos_ocr, None, "")
+            if estado_dest == "ajeno":
+                return messagebox.showerror(
+                    "Factura de otra empresa",
+                    mensaje_dest + "\n\nNo se cargó al formulario.", parent=v)
+            if estado_dest == "dudoso":
+                if not messagebox.askyesno(
+                        "Destinatario dudoso",
+                        mensaje_dest + "\n\n¿Está seguro de que la factura es de nuestra empresa?",
+                        parent=v):
+                    return
             resumen = []
             for clave, etiqueta in (("tipo_documento", "Tipo"), ("numero", "N° documento"),
                                     ("fecha", "Fecha"), ("proveedor", "Proveedor"),
@@ -9009,11 +9499,13 @@ class FacturasRecibidasTab:
                     "El OCR no pudo leer los datos. El archivo quedó adjunto; "
                     "complete el formulario a mano.",
                     parent=v)
+            _es_ia = bool((datos_ocr.get("_meta_ia") or {}).get("ok"))
+            _fuente = "IA (Gemini)" if _es_ia else "el OCR"
             if messagebox.askyesno(
                     origen,
-                    "Datos detectados por el OCR:\n\n%s\n\n"
+                    "Datos detectados por %s:\n\n%s\n\n"
                     "¿Desea cargarlos en el formulario?\n"
-                    "(Puede corregirlos antes de guardar.)" % "\n".join(resumen),
+                    "(Puede corregirlos antes de guardar.)" % (_fuente, "\n".join(resumen)),
                     parent=v):
                 _aplicar_datos_ocr(datos_ocr)
                 messagebox.showinfo("Datos cargados",
@@ -9044,16 +9536,30 @@ class FacturasRecibidasTab:
                 lbl_adjunto.configure(text=_texto_adjunto())
             except Exception:
                 pass
-            _aviso = self._aviso_procesando("⏳ Leyendo el archivo... (OCR)")
-            try:
-                datos_ocr, _ = _leer_datos_ocr(ruta)
-            finally:
-                self._cerrar_aviso(_aviso)
+            cerrar_aviso = self._aviso_procesando_diferido("⏳ Leyendo el archivo... (IA/OCR)")
+            def tarea_lectura():
                 try:
-                    v.grab_set()
+                    datos_ocr, _texto = _leer_datos_ocr(ruta)
+                except Exception as e:
+                    print("Aviso - lectura del archivo:", e)
+                    datos_ocr = {}
+                def terminar():
+                    try:
+                        if not v.winfo_exists():
+                            return
+                    except Exception:
+                        return
+                    cerrar_aviso()
+                    try:
+                        v.grab_set()
+                    except Exception:
+                        pass
+                    _aplicar_ocr_editor(datos_ocr, "Archivo cargado")
+                try:
+                    v.after(0, terminar)
                 except Exception:
-                    pass
-            _aplicar_ocr_editor(datos_ocr, "Archivo cargado")
+                    terminar()
+            threading.Thread(target=tarea_lectura, daemon=True).start()
 
         def escanear_telefono_editor():
             """📱 Recibe una foto del teléfono y la carga en el editor."""
@@ -9070,7 +9576,7 @@ class FacturasRecibidasTab:
 
             def terminar(pdf, datos_ocr, aviso):
                 try:
-                    self._cerrar_aviso(aviso)
+                    aviso()
                 except Exception:
                     pass
                 try:
@@ -9091,7 +9597,7 @@ class FacturasRecibidasTab:
 
             def error_telefono(error, aviso):
                 try:
-                    self._cerrar_aviso(aviso)
+                    aviso()
                 except Exception:
                     pass
                 try:
@@ -9107,7 +9613,7 @@ class FacturasRecibidasTab:
                         v.grab_release()
                     except Exception:
                         pass
-                    aviso = self._aviso_procesando("⏳ Procesando la foto del teléfono...")
+                    aviso = self._aviso_procesando_diferido("⏳ Procesando la foto del teléfono...")
 
                     def tarea():
                         try:
@@ -9120,7 +9626,19 @@ class FacturasRecibidasTab:
                                     texto = leer_ocr_windows(pdf) or ""
                                 except Exception:
                                     texto = ""
-                            datos_ocr = extraer_datos_de_texto(texto) if str(texto or "").strip() else {}
+                            # 🤖 Primero IA; si falla, el lector de texto del OCR.
+                            datos_ocr = {}
+                            if pdf:
+                                datos_ia, meta_ia = self._leer_comprobante_ia(
+                                    pdf, texto_ocr=texto)
+                                if datos_ia:
+                                    datos_ia["_meta_ia"] = meta_ia
+                                    datos_ocr = datos_ia
+                                else:
+                                    print("Aviso - IA Gemini (teléfono):",
+                                          (meta_ia or {}).get("error"))
+                            if not datos_ocr and str(texto or "").strip():
+                                datos_ocr = extraer_datos_de_texto(texto)
                             try:
                                 v.after(0, lambda: terminar(pdf, datos_ocr, aviso))
                             except Exception:
@@ -9207,15 +9725,22 @@ class FacturasRecibidasTab:
                     lbl_adjunto.configure(text=_texto_adjunto())
                 except Exception:
                     pass
-                _aviso = self._aviso_procesando("⏳ Leyendo la factura escaneada... (OCR)")
+                _aviso = self._aviso_procesando("⏳ Leyendo la factura escaneada... (IA/OCR)")
                 try:
                     _datos_ocr, _ = _leer_datos_ocr(_pdf)
                 finally:
-                    self._cerrar_aviso(_aviso)
+                    try:
+                        self._cerrar_aviso(_aviso, minimo=1.5)
+                    except Exception:
+                        pass
                     try:
                         v.grab_set()
                     except Exception:
                         pass
+                try:
+                    _datos_ocr = self._asegurar_proveedor_ia(_datos_ocr)
+                except Exception as e_prov:
+                    print("Aviso - proveedor del escaneo:", e_prov)
                 _prov_leido = _datos_ocr.get("proveedor") or ""
                 if isinstance(_prov_leido, (tuple, list)):
                     _prov_leido = (_prov_leido[1] if len(_prov_leido) > 1
@@ -9247,12 +9772,14 @@ class FacturasRecibidasTab:
                         "El OCR no pudo leer los datos: complete el formulario a mano y "
                         "pulse «💾 Guardar» para conservar el archivo.",
                         parent=v)
+                _fuente_scan = ("IA (Gemini)" if (_datos_ocr.get("_meta_ia") or {}).get("ok")
+                                else "el OCR")
                 if messagebox.askyesno(
                         "Factura escaneada",
                         "La factura quedó lista para adjuntarse al registro.\n\n"
-                        "Datos detectados por el OCR:\n\n%s\n\n"
+                        "Datos detectados por %s:\n\n%s\n\n"
                         "¿Desea cargarlos en el formulario?\n"
-                        "(Puede corregirlos antes de guardar.)" % "\n".join(_resumen),
+                        "(Puede corregirlos antes de guardar.)" % (_fuente_scan, "\n".join(_resumen)),
                         parent=v):
                     _aplicar_datos_ocr(_datos_ocr)
                     messagebox.showinfo(
@@ -10484,7 +11011,41 @@ class CuentasPorPagarTab:
             else:
                 lbl_comp.configure(text="Sin comprobante cargado", text_color="#999999")
         def aplicar_ocr(ruta):
-            """🔎 Lee el comprobante con OCR y rellena fecha, monto y N° de operación."""
+            """🔎 Lee el comprobante (IA) y rellena fecha, monto y N° de operación."""
+            # 🤖 1) Lectura con IA (Gemini).
+            datos_ia = _leer_pago_con_ia(ruta)
+            if datos_ia:
+                _avisos_ia = []
+                try:
+                    if datos_ia.get("operacion"):
+                        ent_oper.delete(0, tk.END)
+                        ent_oper.insert(0, str(datos_ia["operacion"]))
+                        _avisos_ia.append("N° operación: " + str(datos_ia["operacion"]))
+                except Exception:
+                    pass
+                try:
+                    if datos_ia.get("fecha"):
+                        _f_ia = _fecha_dd_mm_aaaa(str(datos_ia["fecha"])) or str(datos_ia["fecha"])
+                        ent_fecha.delete(0, tk.END)
+                        ent_fecha.insert(0, _f_ia)
+                        _avisos_ia.append("Fecha: " + str(datos_ia["fecha"]))
+                except Exception:
+                    pass
+                try:
+                    if datos_ia.get("monto") and float(datos_ia["monto"]) > 0:
+                        ent_monto.delete(0, tk.END)
+                        ent_monto.insert(0, formatear_numero_entrada(float(datos_ia["monto"])))
+                        actualizar_calc()
+                        _avisos_ia.append("Monto: %.2f" % float(datos_ia["monto"]))
+                except Exception:
+                    pass
+                try:
+                    lbl_comp.configure(
+                        text="📎 " + os.path.basename(ruta) + "   ·   " + " · ".join(_avisos_ia),
+                        text_color="#1e8449")
+                except Exception:
+                    pass
+                return _avisos_ia
             try:
                 lbl_comp.configure(text="⏳ Analizando OCR del comprobante... espere",
                                    text_color="#b9770e")
@@ -11282,6 +11843,71 @@ class CuentasPorPagarTab:
                 "Pulse \u00ab\U0001F504 Actualizar\u00bb en la pestaña y vuelva a intentarlo.", parent=ventana_para_mensaje(getattr(self, "main_root", None)))
         buscar_factura()
 
+    def _leer_pago_ia(self, ruta):
+        """Lee un comprobante de pago con Gemini. Devuelve dict o None."""
+        if ia_gemini is None:
+            return None
+        try:
+            resultado = ia_gemini.leer_comprobante_pago(ruta)
+        except Exception as e:
+            print("Aviso - comprobante de pago IA:", e)
+            return None
+        if resultado.get("ok") and resultado.get("datos"):
+            return resultado["datos"]
+        print("Aviso - comprobante de pago IA:", resultado.get("error"))
+        return None
+
+    def _aviso_pago_ia(self, mensaje="🤖 Leyendo el comprobante con IA (Gemini)... espere"):
+        """Ventanita mientras la IA lee el comprobante de pago."""
+        try:
+            ventana = ctk.CTkToplevel(self.main_root)
+            ventana.title("Leyendo comprobante")
+            ventana.geometry("390x120")
+            ventana.resizable(False, False)
+            try:
+                ventana.transient(self.main_root)
+                ventana.grab_set()
+            except Exception:
+                pass
+            ctk.CTkLabel(ventana, text=mensaje, font=("Arial", 12, "bold"),
+                         wraplength=350, justify="center").pack(expand=True, padx=16, pady=16)
+            try:
+                ventana._inicio_aviso = time.time()
+            except Exception:
+                pass
+            ventana.update_idletasks()
+            ventana.update()
+            try:
+                ventana.lift()
+                ventana.attributes("-topmost", True)
+            except Exception:
+                pass
+            return ventana
+        except Exception:
+            return None
+
+    def _cerrar_pago_ia(self, ventana, minimo=1.0):
+        try:
+            if ventana is None:
+                return
+            try:
+                restante = float(minimo) - (time.time() - getattr(ventana, "_inicio_aviso", time.time()))
+                if restante > 0:
+                    ventana.update()
+                    time.sleep(min(restante, 1.5))
+            except Exception:
+                pass
+            try:
+                ventana.grab_release()
+            except Exception:
+                pass
+            try:
+                ventana.destroy()
+            except Exception:
+                pass
+        except Exception:
+            pass
+
     def escanear_comprobante_pago(self, padre, al_terminar):
         """🖨️ Escanea el comprobante de pago y avisa SIEMPRE del resultado.
 
@@ -11316,6 +11942,56 @@ class CuentasPorPagarTab:
                 except Exception:
                     pass
                 return ""
+            # 🤖 1) Lectura con IA (Gemini): fecha, monto SIN comisión y N° de operación.
+            try:
+                _aviso_ia = self._aviso_pago_ia()
+            except AttributeError:
+                try:
+                    _aviso_ia = self._aviso_procesando(
+                        "🤖 Leyendo el comprobante con IA (Gemini)... espere")
+                except Exception:
+                    _aviso_ia = None
+            try:
+                _datos_ia = _leer_pago_con_ia(_pags[0])
+            finally:
+                try:
+                    self._cerrar_pago_ia(_aviso_ia)
+                except AttributeError:
+                    try:
+                        self._cerrar_aviso(_aviso_ia)
+                    except Exception:
+                        pass
+            if _datos_ia:
+                _num_ia = _datos_ia.get("operacion") or ""
+                _fecha_ia = _datos_ia.get("fecha") or ""
+                _monto_ia = _datos_ia.get("monto") or 0.0
+                _com_ia = _datos_ia.get("comision") or 0.0
+                # 🤖 Marca para que la ventana de pago sepa que el importe viene
+                #    de la IA (con decimales) y NO se recorte contra el saldo.
+                _ia_anterior = getattr(self, "_pago_monto_ia", False)
+                _datos_anterior = getattr(self, "_pago_datos_ia", {})
+                try:
+                    self._pago_monto_ia = True
+                    self._pago_datos_ia = _datos_ia
+                    try:
+                        al_terminar(_pags[0], _num_ia, _fecha_ia, _monto_ia, _com_ia)
+                    except TypeError:
+                        try:
+                            al_terminar(_pags[0], _num_ia, _fecha_ia, _monto_ia)
+                        except TypeError:
+                            try:
+                                al_terminar(_pags[0], _num_ia, _fecha_ia)
+                            except TypeError:
+                                al_terminar(_pags[0])
+                finally:
+                    self._pago_monto_ia = _ia_anterior
+                    self._pago_datos_ia = _datos_anterior
+                try:
+                    _traer_ventana_al_frente()
+                except Exception:
+                    pass
+                return _pags[0]
+
             def _ocr_pago():
                 return _ocr_comprobante_con_reintentos(_pags)
 
@@ -11578,7 +12254,10 @@ class CuentasPorPagarTab:
             if monto_val > (_total_a_pagar() + 0.01):
                 return messagebox.showerror(
                     "Error",
-                    "El monto supera el saldo pendiente (máximo %s)." % formatear_moneda(_total_a_pagar()),
+                    "El monto (%s) supera el saldo pendiente de esta factura (%s).\n\n"
+                    "Revise si seleccionó la factura correcta o si el comprobante "
+                    "corresponde a otro proveedor."
+                    % (formatear_moneda(monto_val), formatear_moneda(_total_a_pagar())),
                     parent=v_pago)
 
             fecha_val = _fecha_dd_mm_aaaa(ent_fecha.get().strip())
@@ -11746,8 +12425,13 @@ class CuentasPorPagarTab:
                     except Exception as e_res:
                         print("Aviso - respaldo de datos del comprobante:", e_res)
                 # 💵 Si el OCR perdió el punto decimal (30000 por 300.00), se
-                #    corrige contra el saldo real de la factura.
-                monto_leido = _monto_pago_coherente(monto_leido, saldo_actual)
+                #    corrige contra el saldo real de la factura. Si el importe
+                #    viene de la IA, se respeta tal cual (aunque supere el saldo).
+                _es_ia = bool(getattr(self, "_pago_monto_ia", False))
+                if _es_ia:
+                    monto_leido = round(float(monto_leido or 0), 2)
+                else:
+                    monto_leido = _monto_pago_coherente(monto_leido, saldo_actual)
                 texto_aviso = "🖨️ Comprobante escaneado: " + os.path.basename(ruta)
                 try:
                     # 🧾 El N° de operación leído por OCR va al campo de la ventana
@@ -11771,9 +12455,22 @@ class CuentasPorPagarTab:
                     print("Aviso - fecha del comprobante:", e_fe)
                 try:
                     # 💵 El importe leído completa el monto si el campo está vacío
-                    if monto_leido and not ent_monto.get().strip():
+                    #    o si todavía tiene el saldo completo que se puso por defecto.
+                    _monto_campo = _a_numero(ent_monto.get()) if ent_monto.get().strip() else 0.0
+                    if monto_leido and (not ent_monto.get().strip()
+                                        or abs(_monto_campo - saldo_actual) < 0.01):
+                        ent_monto.delete(0, "end")
                         ent_monto.insert(0, formatear_numero_entrada(float(monto_leido)))
                         texto_aviso += "   ·   Monto leído: " + formatear_moneda(monto_leido)
+                        if _es_ia and monto_leido > (saldo_actual + 0.01):
+                            messagebox.showwarning(
+                                "Monto del comprobante",
+                                "El comprobante dice %s y el saldo pendiente es %s.\n\n"
+                                "Se colocó el monto del comprobante; revise si el pago "
+                                "es correcto o si corresponde a otra factura."
+                                % (formatear_moneda(monto_leido),
+                                   formatear_moneda(saldo_actual)),
+                                parent=v_pago)
                         try:
                             actualizar_totales()
                         except Exception:
@@ -11809,6 +12506,14 @@ class CuentasPorPagarTab:
                     lbl_soporte.configure(text=texto_aviso, text_color="#1e8449")
                 except Exception:
                     pass
+                try:
+                    _datos_pago = getattr(self, "_pago_datos_ia", {}) or {}
+                    _marcar_pagado_por_tercero(
+                        v_pago, proveedor, _datos_pago.get("beneficiario"),
+                        var_tercero, ent_tercero, _toggle_tercero,
+                        ordenante=_datos_pago.get("ordenante"))
+                except Exception:
+                    pass
             self.escanear_comprobante_pago(v_pago, al_terminar)
 
         def cargar_soporte():
@@ -11816,6 +12521,58 @@ class CuentasPorPagarTab:
             if not r:
                 return
             self._soporte_escaneado = r
+            # 🤖 1) Lectura con IA (Gemini): fecha, monto SIN comisión y N° de operación.
+            _aviso_ia = self._aviso_pago_ia()
+            try:
+                _datos_ia = self._leer_pago_ia(r)
+            finally:
+                self._cerrar_pago_ia(_aviso_ia)
+            if _datos_ia:
+                try:
+                    if _datos_ia.get("fecha"):
+                        ent_fecha.delete(0, "end")
+                        ent_fecha.insert(0, _fecha_dd_mm_aaaa(str(_datos_ia["fecha"])))
+                    if _datos_ia.get("operacion"):
+                        ent_operacion.delete(0, "end")
+                        ent_operacion.insert(0, str(_datos_ia["operacion"]))
+                    # 💵 La IA sí lee el importe con decimales: se usa tal cual,
+                    #    aunque supere el saldo (el comprobante manda; el usuario
+                    #    revisa si es pago total, parcial o de otra factura).
+                    _monto_ia = round(float(_datos_ia.get("monto") or 0), 2)
+                    if _monto_ia > 0:
+                        ent_monto.delete(0, "end")
+                        ent_monto.insert(0, formatear_numero_entrada(_monto_ia))
+                        if _monto_ia > (saldo_actual + 0.01):
+                            messagebox.showwarning(
+                                "Monto del comprobante",
+                                "El comprobante dice %s y el saldo pendiente es %s.\n\n"
+                                "Se colocó el monto del comprobante; revise si el pago "
+                                "es correcto o si corresponde a otra factura."
+                                % (formatear_moneda(_monto_ia),
+                                   formatear_moneda(saldo_actual)),
+                                parent=v_pago)
+                    _comision_ia = float(_datos_ia.get("comision") or 0)
+                    if _comision_ia > 0:
+                        var_comision.set(True)
+                        ent_comision.delete(0, "end")
+                        ent_comision.insert(0, formatear_numero_entrada(_comision_ia))
+                        _monto_actual = (_a_numero(ent_monto.get())
+                                         if ent_monto.get().strip() else 0.0)
+                        if (not ent_monto.get().strip()
+                                or abs(_monto_actual - saldo_actual) < 0.01
+                                or abs(_monto_actual - (saldo_actual + _comision_ia)) < 0.01):
+                            ent_monto.delete(0, "end")
+                            ent_monto.insert(0, formatear_numero_entrada(
+                                saldo_actual + _comision_ia))
+                    actualizar_calc()
+                    lbl_soporte.configure(text="📎 " + os.path.basename(r), text_color="#1e8449")
+                    _marcar_pagado_por_tercero(
+                        v_pago, proveedor, _datos_ia.get("beneficiario"),
+                        var_tercero, ent_tercero, _toggle_tercero,
+                        ordenante=_datos_ia.get("ordenante"))
+                    return
+                except Exception as e_ia_fill:
+                    print("Aviso - datos IA del soporte:", e_ia_fill)
             # 📅 Se completan los datos leídos del archivo (fecha, operación, monto)
             _d_arch = {}
             _texto = ""
@@ -12385,6 +13142,27 @@ class CuentasPorPagarTab:
                 lbl_comp.configure(text=("📎 " + os.path.basename(r)) if r else "Sin comprobante cargado",
                                    text_color="#1e8449" if r else "#999999")
 
+            def _aplicar_datos_pago(datos):
+                """Vuelca fecha, N° de operación, monto y comisión leídos del comprobante."""
+                datos = datos or {}
+                try:
+                    if datos.get("fecha"):
+                        ent_mod_fecha.delete(0, "end")
+                        ent_mod_fecha.insert(0, _fecha_dd_mm_aaaa(str(datos["fecha"])))
+                    if datos.get("operacion"):
+                        ent_edit_oper.delete(0, "end")
+                        ent_edit_oper.insert(0, str(datos["operacion"]))
+                    monto = float(datos.get("monto") or 0)
+                    if monto > 0:
+                        ent_mod_monto.delete(0, "end")
+                        ent_mod_monto.insert(0, formatear_numero_entrada(monto))
+                    comision = float(datos.get("comision") or 0)
+                    if comision > 0:
+                        ent_mod_comision.delete(0, "end")
+                        ent_mod_comision.insert(0, formatear_numero_entrada(comision))
+                except Exception as e_datos:
+                    print("Aviso - datos del pago:", e_datos)
+
             def _cargar_comp():
                 try:
                     from tkinter import filedialog
@@ -12396,14 +13174,39 @@ class CuentasPorPagarTab:
                 if r:
                     ruta_comp["ruta"] = r
                     _lbl_comp()
+                    _aviso = self._aviso_pago_ia()
+                    try:
+                        _datos_ia = self._leer_pago_ia(r)
+                    finally:
+                        self._cerrar_pago_ia(_aviso)
+                    _aplicar_datos_pago(_datos_ia)
+                    _avisar_beneficiario_distinto(
+                        v_mod_pago, proveedor, (_datos_ia or {}).get("beneficiario"))
 
             def _escanear_comp():
-                def al_terminar(r):
+                def al_terminar(r, numero_operacion="", fecha_leida="", monto_leido=0.0,
+                                comision_leida=0.0):
                     if r:
                         ruta_comp["ruta"] = r
                         _lbl_comp()
-                        messagebox.showinfo("Comprobante", "Se escaneó el comprobante:\n" + os.path.basename(r),
-                                            parent=v_mod_pago)
+                        _aplicar_datos_pago({
+                            "fecha": fecha_leida,
+                            "operacion": numero_operacion,
+                            "monto": monto_leido,
+                            "comision": comision_leida,
+                        })
+                        _leidos = []
+                        if fecha_leida: _leidos.append("Fecha: " + str(fecha_leida))
+                        if numero_operacion: _leidos.append("N° operación: " + str(numero_operacion))
+                        if monto_leido: _leidos.append("Monto: " + formatear_moneda(float(monto_leido)))
+                        messagebox.showinfo(
+                            "Comprobante",
+                            "Se escaneó el comprobante:\n" + os.path.basename(r)
+                            + ("\n\nDatos leídos:\n" + "\n".join(_leidos) if _leidos else ""),
+                            parent=v_mod_pago)
+                        _avisar_beneficiario_distinto(
+                            v_mod_pago, proveedor,
+                            (getattr(self, "_pago_datos_ia", {}) or {}).get("beneficiario"))
                 self.escanear_comprobante_pago(v_mod_pago, al_terminar)
 
             def _ver_comp():

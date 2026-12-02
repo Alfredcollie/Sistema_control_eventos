@@ -13,6 +13,18 @@ from tkinter import messagebox, filedialog, ttk, colorchooser
 import sys
 import ctypes
 import os
+
+# 🪟🍎 En la app compilada (--windowed) sys.stdout/stderr pueden ser None.
+#    Se redirigen a un flujo nulo para que los print() no fallen ni en Windows
+#    ni en macOS (incluido Apple Silicon).
+try:
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+except Exception:
+    pass
+
 from formato_numeros import formatear_numero
 import time
 import json
@@ -3114,6 +3126,88 @@ class ControlGeneralEventos:
         ent_ult_rec.pack(side="left", padx=5)
         ent_ult_rec.insert(0, config_actual.get("ultimo_recibo", "E001-0"))
 
+        # ---------- 1.2 INTELIGENCIA ARTIFICIAL (GOOGLE GEMINI) ----------
+        f_ia = ctk.CTkFrame(f_scroll, corner_radius=10, fg_color="#eef7ff",
+                            border_width=1, border_color="#9bc7ef")
+        f_ia.pack(fill="x", padx=10, pady=10, ipady=10)
+        ctk.CTkLabel(f_ia, text="🤖 Lectura de facturas con IA (Google Gemini)",
+                     font=("Arial", 14, "bold"), text_color="#1f538d").pack(anchor="w", padx=15, pady=(10, 2))
+        ctk.CTkLabel(
+            f_ia,
+            text=("Se usa para leer facturas, boletas y recibos escaneados (foto del teléfono, PDF o "
+                  "multifuncional). La clave se guarda SOLO en este equipo; también puede venir de la "
+                  "variable de entorno GEMINI_API_KEY."),
+            font=("Arial", 10, "italic"), text_color="#5d6d7e",
+            justify="left", wraplength=820).pack(anchor="w", padx=15, pady=(0, 8))
+        f_ia_row = ctk.CTkFrame(f_ia, fg_color="transparent")
+        f_ia_row.pack(fill="x", padx=15, pady=4)
+        ctk.CTkLabel(f_ia_row, text="Clave API (GEMINI_API_KEY):", font=("Arial", 11, "bold"),
+                     width=190, anchor="w").pack(side="left")
+        ent_gemini_key = ctk.CTkEntry(f_ia_row, width=420, show="•")
+        ent_gemini_key.pack(side="left", padx=5)
+        ent_gemini_key.insert(0, config_actual.get("gemini_api_key", ""))
+
+        def _ver_clave_ia():
+            try:
+                ent_gemini_key.configure(show="" if str(ent_gemini_key.cget("show")) else "•")
+            except Exception:
+                pass
+
+        def _probar_ia():
+            clave = ent_gemini_key.get().strip()
+            if not clave:
+                return messagebox.showwarning("IA Gemini", "Escriba la clave GEMINI_API_KEY.", parent=v_conf)
+            lbl_ia_estado.configure(text="⏳ Probando la conexión con Google Gemini...", text_color="#1f538d")
+            try:
+                v_conf.update_idletasks()
+            except Exception:
+                pass
+
+            def tarea():
+                try:
+                    import ia_gemini as _ia
+                    ok, detalle = _ia.probar_conexion({"gemini_api_key": clave})
+                except Exception as e:
+                    ok, detalle = False, str(e)
+
+                def mostrar():
+                    try:
+                        lbl_ia_estado.configure(text=("✅ " if ok else "❌ ") + detalle,
+                                                text_color=("#1e8449" if ok else "#c0392b"))
+                    except Exception:
+                        pass
+                    if not ok:
+                        messagebox.showerror("IA Gemini", detalle, parent=v_conf)
+
+                try:
+                    v_conf.after(0, mostrar)
+                except Exception:
+                    mostrar()
+
+            threading.Thread(target=tarea, daemon=True).start()
+
+        ctk.CTkButton(f_ia_row, text="👁", width=40, fg_color="#7f8c8d", hover_color="#606b6b",
+                      command=_ver_clave_ia).pack(side="left", padx=4)
+        ctk.CTkButton(f_ia_row, text="🔌 Probar", width=100, fg_color="#1f538d",
+                      hover_color="#163b65", command=_probar_ia).pack(side="left", padx=4)
+        f_ia_modelo = ctk.CTkFrame(f_ia, fg_color="transparent")
+        f_ia_modelo.pack(fill="x", padx=15, pady=(4, 0))
+        ctk.CTkLabel(f_ia_modelo, text="Modelo:", font=("Arial", 11, "bold"),
+                     width=190, anchor="w").pack(side="left")
+        cmb_gemini_modelo = ctk.CTkOptionMenu(
+            f_ia_modelo, width=260,
+            values=["gemini-3.5-flash-lite", "gemini-flash-latest",
+                    "gemini-3.6-flash"])
+        cmb_gemini_modelo.pack(side="left", padx=5)
+        _modelo_guardado = str(config_actual.get("gemini_modelo") or "gemini-3.5-flash-lite").strip()
+        cmb_gemini_modelo.set(_modelo_guardado or "gemini-3.5-flash-lite")
+        ctk.CTkLabel(f_ia_modelo,
+                     text="3.5-flash-lite = más rápido · flash-latest = más preciso",
+                     font=("Arial", 9, "italic"), text_color="#5d6d7e").pack(side="left", padx=8)
+        lbl_ia_estado = ctk.CTkLabel(f_ia, text="", font=("Arial", 10, "bold"),
+                                     text_color="gray", justify="left", wraplength=820, anchor="w")
+        lbl_ia_estado.pack(anchor="w", padx=15, pady=(2, 0))
+
         # ---------- 1.5 FECHA DE COMIENZO DEL SISTEMA (CORTE DE COMPRAS Y VENTAS) ----------
         f_corte = ctk.CTkFrame(f_scroll, corner_radius=10, fg_color="#fff7ed", border_width=1, border_color="#fdba74")
         f_corte.pack(fill="x", padx=10, pady=10, ipady=10)
@@ -4508,6 +4602,8 @@ class ControlGeneralEventos:
                 "ultimo_factura": ent_ult_fac.get().strip() or "F001-0",
                 "ultimo_boleta": ent_ult_bol.get().strip() or "B001-0",
                 "ultimo_recibo": ent_ult_rec.get().strip() or "E001-0",
+                "gemini_api_key": ent_gemini_key.get().strip(),
+                "gemini_modelo": cmb_gemini_modelo.get().strip(),
                 "usuario_sol": ent_user_sol.get().strip(),
                 "clave_sol": ent_clave_sol.get().strip(),
                 "client_id_sire": ent_client_id.get().strip(),

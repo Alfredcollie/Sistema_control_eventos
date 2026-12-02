@@ -571,23 +571,9 @@ def escanear(carpeta, dispositivo="", dpi=300, color="Escala de grises",
     except Exception:
         paginas = 1
 
-    # 🔧 Si el identificador guardado ya no existe (Windows a veces le agrega un
-    #    sufijo al DeviceID), se usa el que el sistema detecta ahora. Se hace
-    #    SOLO al escanear, para no tocar la detección de la ventana de ajustes.
-    try:
-        if dispositivo:
-            _detectados = [str(d.get("id") or "") for d in listar_escaneres()]
-            if _detectados and dispositivo not in _detectados:
-                _elegido = ""
-                for _idd in _detectados:
-                    if _idd.startswith(dispositivo) or dispositivo.startswith(_idd):
-                        _elegido = _idd
-                        break
-                dispositivo = _elegido or _detectados[0]
-                print("[Escáner] Dispositivo ajustado a:", dispositivo)
-    except Exception as e_aj:
-        print("[Escáner] No se pudo validar el dispositivo:", e_aj)
-
+    # ⚡ El listado de escáneres (PowerShell/WIA) demora varios segundos. Ya NO
+    #    se hace antes de escanear: se intenta directo con el dispositivo
+    #    guardado y, SOLO si falla, se valida/detecta y se reintenta.
     marca = datetime.now().strftime("%Y%m%d_%H%M%S")
     destino = os.path.join(carpeta, "escaneo_" + marca)
     os.makedirs(destino, exist_ok=True)
@@ -633,6 +619,7 @@ def escanear(carpeta, dispositivo="", dpi=300, color="Escala de grises",
     else:
         # El escáner a veces responde "dispositivo ocupado" (sobre todo si se acaba
         # de escanear): se reintenta un par de veces antes de rendirse.
+        _dispositivo_validado = False
         for intento in range(1, 4):
             res = _ejecutar_ps(_PS_ESCANEAR, [destino, dispositivo, dpi, intent, origen_wia, paginas] + list(area if area else ['', '', '', '']), timeout=90)
             paginas_ok = [str(p) for p in (res.get("paginas") or []) if os.path.exists(str(p))]
@@ -642,6 +629,23 @@ def escanear(carpeta, dispositivo="", dpi=300, color="Escala de grises",
             if paginas_ok:
                 _cache_guardar(modo="wia")
                 break
+            # 🔧 Si falló, recién ahora se valida el identificador guardado
+            #    (Windows a veces le agrega un sufijo al DeviceID).
+            if not _dispositivo_validado and dispositivo:
+                _dispositivo_validado = True
+                try:
+                    _detectados = [str(d.get("id") or "") for d in listar_escaneres()]
+                    if _detectados and dispositivo not in _detectados:
+                        _elegido = ""
+                        for _idd in _detectados:
+                            if _idd.startswith(dispositivo) or dispositivo.startswith(_idd):
+                                _elegido = _idd
+                                break
+                        dispositivo = _elegido or _detectados[0]
+                        print("[Escáner] Dispositivo ajustado a:", dispositivo)
+                        continue
+                except Exception as e_aj:
+                    print("[Escáner] No se pudo validar el dispositivo:", e_aj)
             if not _error_ocupado(error) or intento == 3:
                 break
             aviso = (aviso + " El escaner estaba ocupado; se reintento.").strip()

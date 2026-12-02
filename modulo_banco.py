@@ -28,7 +28,15 @@ import sys
 import subprocess
 import tempfile
 import threading
+import time
 import transferencias_soporte as tx_soporte
+
+# 🤖 Lectura de comprobantes de pago con IA (Google Gemini).
+try:
+    import ia_gemini
+except Exception as _error_ia_gemini:  # pragma: no cover
+    ia_gemini = None
+    print("Aviso - IA Gemini no disponible en Banco:", _error_ia_gemini)
 from datetime import datetime
 
 from colores_montos import preparar as preparar_colores_montos, filtrar_todas as filtrar_montos_negativos
@@ -3851,9 +3859,35 @@ class ModuloBancoApp:
             aviso = "No se pudo armar el PDF (" + str(exc) + "); se adjunta la imagen."
         return paginas, pdf, aviso
 
-    def _escanear_transferencia_ocr(self, config, motor):
+    def _leer_pago_ia(self, ruta):
+        """Lee un comprobante de pago con Gemini. Devuelve dict o None."""
+        if ia_gemini is None:
+            return None
+        try:
+            resultado = ia_gemini.leer_comprobante_pago(ruta)
+        except Exception as e:
+            print("[Banco] IA comprobante de pago:", e)
+            return None
+        if resultado.get("ok") and resultado.get("datos"):
+            return resultado["datos"]
+        print("[Banco] IA comprobante de pago:", resultado.get("error"))
+        return None
+
+    def _datos_pago_tx(self, datos_ia):
+        """Adapta lo leído por la IA al formato del comprobante de transferencia."""
+        datos_ia = datos_ia or {}
+        return {
+            "fecha": datos_ia.get("fecha") or "",
+            "monto": datos_ia.get("monto") or 0.0,
+            "referencia": datos_ia.get("operacion") or "",
+            "comision": datos_ia.get("comision") or 0.0,
+        }
+
+    def _escanear_transferencia_ocr(self, config, motor, con_ocr=True):
         """Escanea a 300 ppp; si el OCR no lee bien, repite el escaneo a 600 ppp."""
         paginas, pdf, aviso = self._escanear_paginas(config, motor, 300)
+        if not con_ocr:
+            return paginas, pdf, "", aviso
         texto = self._lista_para_ocr(motor, paginas)
         if not self._ocr_suficiente(texto):
             try:
@@ -4016,9 +4050,23 @@ class ModuloBancoApp:
         def trabajo():
             import escaner as motor
             if escanear:
+                # Primero se escanea una vez; la IA lee esa imagen. Solo si falla
+                # se hace el OCR del sistema (300/600 ppp).
+                paginas, archivo, texto, aviso = self._escanear_transferencia_ocr(
+                    config, motor, con_ocr=False)
+                datos_ia = self._leer_pago_ia(archivo or (paginas[0] if paginas else ""))
+                if datos_ia:
+                    return {"archivo": archivo, "paginas": paginas,
+                            "datos": self._datos_pago_tx(datos_ia),
+                            "aviso": "", "texto": "", "ia": True}
                 paginas, archivo, texto, aviso = self._escanear_transferencia_ocr(config, motor)
             else:
                 paginas, archivo, texto, aviso = [], ruta, "", ""
+                datos_ia = self._leer_pago_ia(archivo)
+                if datos_ia:
+                    return {"archivo": archivo, "paginas": [],
+                            "datos": self._datos_pago_tx(datos_ia),
+                            "aviso": "", "texto": "", "ia": True}
                 try:
                     texto, aviso = tx_soporte.leer_comprobante(archivo, extraer_texto_pdf, motor, fitz)
                 except Exception:
@@ -4041,6 +4089,15 @@ class ModuloBancoApp:
                     entrada.insert(0, formatear_numero_entrada("%.2f" % float(valor)))
                 else:
                     entrada.insert(0, str(valor))
+            # 🏦 Comisión leída del comprobante (si la trae).
+            try:
+                _comision_leida = float(datos.get("comision") or 0)
+                if _comision_leida > 0:
+                    self.ent_tx_comision.delete(0, tk.END)
+                    self.ent_tx_comision.insert(
+                        0, formatear_numero_entrada("%.2f" % _comision_leida))
+            except Exception:
+                pass
 
         def terminado(resultado, error):
             try:
@@ -10599,7 +10656,8 @@ class ModuloBancoApp:
         except Exception:
             pass
 
-        resultado = {"ok": False, "pdf": "", "error": "", "numero": "", "fecha": "", "monto": 0.0}
+        resultado = {"ok": False, "pdf": "", "error": "", "numero": "", "fecha": "",
+                     "monto": 0.0, "comision": 0.0}
 
         def tarea():
             try:
@@ -10620,23 +10678,36 @@ class ModuloBancoApp:
                                        "Comprobante_Pago_%s.pdf" % marca)
                     escaner.imagenes_a_pdf(esc["paginas"], pdf)
                     resultado.update({"ok": True, "pdf": pdf})
-                    # 🧠 OCR: se leen N° de operación, fecha e importe del comprobante
-                    try:
-                        texto_ocr = escaner.texto_de_resultados(escaner.ocr_paginas(esc["paginas"]))
-                    except Exception as e_ocr:
-                        texto_ocr = ""
-                        print("Aviso - OCR del comprobante:", e_ocr)
-                    try:
-                        from modulo_compras import (extraer_numero_operacion,
-                                                    extraer_fecha_comprobante)
-                        resultado["numero"] = extraer_numero_operacion(texto_ocr)
-                        resultado["fecha"] = extraer_fecha_comprobante(texto_ocr)
-                    except Exception as e_op:
-                        print("Aviso - número/fecha del comprobante:", e_op)
-                    try:
-                        resultado["monto"] = monto_del_comprobante(texto_ocr)
-                    except Exception as e_mo:
-                        print("Aviso - monto del comprobante:", e_mo)
+                    # 🤖 1) IA (Gemini): N° de operación, fecha e importe.
+                    datos_ia = self._leer_pago_ia(pdf)
+                    if datos_ia:
+                        resultado["numero"] = datos_ia.get("operacion") or ""
+                        resultado["fecha"] = datos_ia.get("fecha") or ""
+                        resultado["monto"] = datos_ia.get("monto") or 0.0
+                        resultado["comision"] = datos_ia.get("comision") or 0.0
+                    else:
+                        # 🧠 Respaldo: OCR del sistema.
+                        try:
+                            texto_ocr = escaner.texto_de_resultados(escaner.ocr_paginas(esc["paginas"]))
+                        except Exception as e_ocr:
+                            texto_ocr = ""
+                            print("Aviso - OCR del comprobante:", e_ocr)
+                        try:
+                            from modulo_compras import (extraer_numero_operacion,
+                                                        extraer_fecha_comprobante)
+                            resultado["numero"] = extraer_numero_operacion(texto_ocr)
+                            resultado["fecha"] = extraer_fecha_comprobante(texto_ocr)
+                        except Exception as e_op:
+                            print("Aviso - número/fecha del comprobante:", e_op)
+                        try:
+                            resultado["monto"] = monto_del_comprobante(texto_ocr)
+                        except Exception as e_mo:
+                            print("Aviso - monto del comprobante:", e_mo)
+                        try:
+                            from modulo_compras import comision_del_comprobante
+                            resultado["comision"] = comision_del_comprobante(texto_ocr)
+                        except Exception:
+                            resultado["comision"] = 0.0
                 else:
                     resultado["error"] = esc.get("error") or "No se pudo escanear."
             except Exception as e:
@@ -10668,16 +10739,21 @@ class ModuloBancoApp:
                 messagebox.showerror("Escáner", resultado["error"] or "No se pudo escanear.", parent=padre)
             try:
                 al_terminar(resultado["pdf"], resultado.get("numero", ""),
-                            resultado.get("fecha", ""), resultado.get("monto", 0.0))
+                            resultado.get("fecha", ""), resultado.get("monto", 0.0),
+                            resultado.get("comision", 0.0))
             except TypeError:
                 try:
                     al_terminar(resultado["pdf"], resultado.get("numero", ""),
-                                resultado.get("fecha", ""))
+                                resultado.get("fecha", ""), resultado.get("monto", 0.0))
                 except TypeError:
                     try:
-                        al_terminar(resultado["pdf"])
+                        al_terminar(resultado["pdf"], resultado.get("numero", ""),
+                                    resultado.get("fecha", ""))
                     except TypeError:
-                        al_terminar()
+                        try:
+                            al_terminar(resultado["pdf"])
+                        except TypeError:
+                            al_terminar()
         # ⚠️ El escaneo (WIA por PowerShell) debe correr en el HILO PRINCIPAL:
         #    en un hilo aparte el proceso de PowerShell se queda esperando y la
         #    ventana nunca sale de "Escaneando...". El corte de tiempo está en
@@ -11174,14 +11250,70 @@ class ModuloBancoApp:
                 except Exception:
                     pass
 
+        def _completar_datos_pago(datos):
+            """Completa N° de operación, fecha, monto y comisión con lo leído por la IA."""
+            if not datos:
+                return
+            avisos = []
+            try:
+                if datos.get("operacion") and not ent_operacion.get().strip():
+                    ent_operacion.insert(0, str(datos["operacion"]))
+                    avisos.append("N° operación: " + str(datos["operacion"]))
+            except Exception:
+                pass
+            try:
+                if datos.get("fecha"):
+                    ent_fecha.delete(0, "end")
+                    ent_fecha.insert(0, str(datos["fecha"]))
+                    avisos.append("Fecha: " + str(datos["fecha"]))
+            except Exception:
+                pass
+            try:
+                if datos.get("monto") and not ent_monto.get().strip():
+                    ent_monto.insert(0, formatear_numero_entrada("%.2f" % float(datos["monto"])))
+                    avisos.append("Monto: %.2f" % float(datos["monto"]))
+            except Exception:
+                pass
+            try:
+                if datos.get("comision") and float(datos["comision"]) > 0:
+                    ent_comision.delete(0, "end")
+                    ent_comision.insert(0, formatear_numero_entrada("%.2f" % float(datos["comision"])))
+                    var_inter.set(True)
+                    avisos.append("Comisión: %.2f" % float(datos["comision"]))
+            except Exception:
+                pass
+            try:
+                actualizar_total()
+            except Exception:
+                pass
+            if avisos:
+                try:
+                    messagebox.showinfo(
+                        "Comprobante",
+                        "Se leyó el comprobante con IA y se completó:\n"
+                        + " · ".join(avisos), parent=v)
+                except Exception:
+                    pass
+
         def _procesar_soporte_ocr(ruta_elegida):
             _fijar_soporte(ruta_elegida)
             try:
-                lbl_soporte.configure(text="🔎 Leyendo OCR...", text_color="#b9770e")
+                lbl_soporte.configure(text="🤖 Leyendo el comprobante con IA...", text_color="#b9770e")
             except Exception:
                 pass
 
             def trabajo_ocr_archivo():
+                # 🤖 1) IA (Gemini): fecha, monto y N° de operación.
+                datos_ia = self._leer_pago_ia(ruta_elegida)
+                if datos_ia:
+                    def aplicar_ia():
+                        _pintar_soporte()
+                        _completar_datos_pago(datos_ia)
+                    try:
+                        v.after(0, aplicar_ia)
+                    except Exception:
+                        pass
+                    return
                 texto = ""
                 try:
                     import escaner as _motor_ocr
@@ -11318,6 +11450,14 @@ class ModuloBancoApp:
                     paginas = list(rutas or [])
 
                     def trabajo_ocr():
+                        # 🤖 1) IA (Gemini): fecha, monto y N° de operación.
+                        datos_ia = self._leer_pago_ia(paginas[0] if paginas else "")
+                        if datos_ia:
+                            try:
+                                v.after(0, lambda: _completar_datos_pago(datos_ia))
+                            except Exception:
+                                pass
+                            return
                         texto = ""
                         try:
                             import escaner as _esc
@@ -11462,6 +11602,39 @@ class ModuloBancoApp:
             except Exception as error_sync:
                 print("[Banco] sincronizar soporte:", error_sync)
 
+        def _aplicar_datos_pago_banco(datos):
+            """Vuelca fecha, N° de operación, monto y comisión leídos del comprobante."""
+            datos = datos or {}
+            try:
+                if datos.get("fecha"):
+                    ent_fecha.delete(0, "end")
+                    ent_fecha.insert(0, str(datos["fecha"]))
+            except Exception:
+                pass
+            try:
+                if datos.get("operacion"):
+                    ent_operacion.delete(0, "end")
+                    ent_operacion.insert(0, str(datos["operacion"]))
+            except Exception:
+                pass
+            try:
+                if datos.get("monto") and float(datos["monto"]) > 0:
+                    ent_monto.delete(0, "end")
+                    ent_monto.insert(0, formatear_numero_entrada("%.2f" % float(datos["monto"])))
+            except Exception:
+                pass
+            try:
+                if datos.get("comision") and float(datos["comision"]) > 0:
+                    ent_comision.delete(0, "end")
+                    ent_comision.insert(0, formatear_numero_entrada("%.2f" % float(datos["comision"])))
+                    var_inter.set(True)
+            except Exception:
+                pass
+            try:
+                actualizar_total()
+            except Exception:
+                pass
+
         def cargar_comprobante():
             try:
                 from tkinter import filedialog
@@ -11473,6 +11646,21 @@ class ModuloBancoApp:
             if not ruta:
                 return
             _fijar_comprobante(ruta)
+            # 🤖 Lectura con IA: fecha, monto y N° de operación.
+            try:
+                lbl_comprobante.configure(text="🤖 Leyendo el comprobante con IA...",
+                                          text_color="#b9770e")
+                v.update_idletasks()
+            except Exception:
+                pass
+            datos_ia = self._leer_pago_ia(ruta)
+            if datos_ia:
+                _aplicar_datos_pago_banco(datos_ia)
+                try:
+                    lbl_comprobante.configure(text="📎 " + os.path.basename(ruta),
+                                              text_color="#1e8449")
+                except Exception:
+                    pass
 
         def ver_comprobante():
             ruta = ruta_comprobante.get("ruta") or ""
@@ -11494,31 +11682,22 @@ class ModuloBancoApp:
 
         def escanear_comprobante():
             """🖨️ Escanea el comprobante con la multifuncional."""
-            def al_terminar(ruta, numero="", fecha_leida="", monto_leido=0.0):
+            def al_terminar(ruta, numero="", fecha_leida="", monto_leido=0.0,
+                            comision_leida=0.0):
                 if not ruta:
                     return
                 _fijar_comprobante(ruta)
+                _aplicar_datos_pago_banco({
+                    "fecha": fecha_leida,
+                    "operacion": numero,
+                    "monto": monto_leido,
+                    "comision": comision_leida,
+                })
                 avisos = []
-                try:
-                    if numero and not ent_operacion.get().strip():
-                        ent_operacion.insert(0, numero)
-                        avisos.append("N° de operación: " + numero)
-                except Exception:
-                    pass
-                try:
-                    if fecha_leida:
-                        ent_fecha.delete(0, "end")
-                        ent_fecha.insert(0, fecha_leida)
-                        avisos.append("Fecha: " + fecha_leida)
-                except Exception:
-                    pass
-                try:
-                    if monto_leido and not ent_monto.get().strip():
-                        from modulo_compras import formatear_numero_entrada
-                        ent_monto.insert(0, formatear_numero_entrada("%.2f" % float(monto_leido)))
-                        avisos.append("Monto: %.2f" % float(monto_leido))
-                except Exception:
-                    pass
+                if numero: avisos.append("N° de operación: " + str(numero))
+                if fecha_leida: avisos.append("Fecha: " + str(fecha_leida))
+                if monto_leido: avisos.append("Monto: %.2f" % float(monto_leido))
+                if comision_leida: avisos.append("Comisión: %.2f" % float(comision_leida))
                 detalle = ("\n\nSe completó: " + " · ".join(avisos)) if avisos else ""
                 messagebox.showinfo("Comprobante",
                                     "Se escaneó el comprobante de pago:\n"

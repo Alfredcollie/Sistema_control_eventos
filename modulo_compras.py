@@ -2185,25 +2185,53 @@ def _nombre_tercero_valido(nombre):
         return ""
     return t
 
-def _marcar_pagado_por_tercero(ventana, proveedor, beneficiario, var_tercero=None,
-                               ent_tercero=None, activar=None, ordenante=None):
-    """Si el nombre del comprobante no es el de la factura, marca «Pagada por un tercero».
+def _empresa_configurada():
+    """Razón social de la empresa registrada en Configuración General."""
+    try:
+        cfg = cargar_configuracion_regional()
+        for clave in ("razon_social_empresa", "nombre_empresa", "empresa"):
+            valor = " ".join(str(cfg.get(clave) or "").split()).strip()
+            if valor:
+                return valor
+    except Exception:
+        pass
+    return ""
 
-    Usa el nombre que aparece en el voucher (beneficiario; si no, ordenante) y
-    avisa para que el usuario confirme o desmarque la casilla.
+
+def _marcar_pagado_por_tercero(ventana, proveedor, beneficiario, var_tercero=None,
+                               ent_tercero=None, activar=None, ordenante=None,
+                               titular=None, empresa=None):
+    """Marca «Pagada por un tercero» solo si corresponde.
+
+    Regla principal: si el TITULAR del comprobante es la propia empresa
+    configurada en Configuración General, NO es un pago de tercero. Si el
+    titular es otra persona/empresa, el tercero es ese titular. Si no hay
+    titular, se usa el beneficiario/ordenante que no coincida con la factura.
     """
     try:
         prov = " ".join(str(proveedor or "").split()).strip()
         if not prov:
             return False
+        empresa = " ".join(str(empresa if empresa is not None
+                                else _empresa_configurada()).split()).strip()
+        tit = _nombre_tercero_valido(titular)
+        # 🏢 El titular es la propia empresa: es un pago propio, no de tercero.
+        if tit and empresa and _nombres_parecidos(empresa, tit):
+            return False
         elegido = ""
-        origen = "beneficiario"
-        for etiqueta, nombre in (("beneficiario", beneficiario), ("ordenante", ordenante)):
-            nombre = _nombre_tercero_valido(nombre)
-            if nombre and not _nombres_parecidos(prov, nombre):
-                elegido = nombre
-                origen = etiqueta
-                break
+        origen = ""
+        # 👤 Titular distinto de la empresa: el tercero es el titular.
+        if tit and empresa:
+            elegido = tit
+            origen = "titular"
+        # Si no hay titular, se mantiene la lógica anterior.
+        if not elegido:
+            for etiqueta, nombre in (("beneficiario", beneficiario), ("ordenante", ordenante)):
+                nombre = _nombre_tercero_valido(nombre)
+                if nombre and not _nombres_parecidos(prov, nombre):
+                    elegido = nombre
+                    origen = etiqueta
+                    break
         if not elegido:
             return False
         if var_tercero is not None:
@@ -2224,8 +2252,12 @@ def _marcar_pagado_por_tercero(ventana, proveedor, beneficiario, var_tercero=Non
             except Exception:
                 pass
         try:
-            intro = ("El comprobante fue pagado por:"
-                     if origen == "ordenante" else "El comprobante es a nombre de:")
+            if origen == "titular":
+                intro = "El comprobante tiene como titular a:"
+            elif origen == "ordenante":
+                intro = "El comprobante fue pagado por:"
+            else:
+                intro = "El comprobante es a nombre de:"
             messagebox.showwarning(
                 "Pago de un tercero",
                 "%s\n%s\n\n"
@@ -12530,7 +12562,8 @@ class CuentasPorPagarTab:
                     _marcar_pagado_por_tercero(
                         v_pago, proveedor, _datos_pago.get("beneficiario"),
                         var_tercero, ent_tercero, _toggle_tercero,
-                        ordenante=_datos_pago.get("ordenante"))
+                        ordenante=_datos_pago.get("ordenante"),
+                        titular=_datos_pago.get("titular"))
                 except Exception:
                     pass
             self.escanear_comprobante_pago(v_pago, al_terminar)
@@ -12588,7 +12621,8 @@ class CuentasPorPagarTab:
                     _marcar_pagado_por_tercero(
                         v_pago, proveedor, _datos_ia.get("beneficiario"),
                         var_tercero, ent_tercero, _toggle_tercero,
-                        ordenante=_datos_ia.get("ordenante"))
+                        ordenante=_datos_ia.get("ordenante"),
+                        titular=_datos_ia.get("titular"))
                     return
                 except Exception as e_ia_fill:
                     print("Aviso - datos IA del soporte:", e_ia_fill)

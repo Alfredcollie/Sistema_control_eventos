@@ -26,7 +26,7 @@ Uso típico:
     ruta = ruta_documento("compra_factura", nombre_archivo,
                           fecha=fecha, ruc=ruc, nombre=proveedor,
                           ruta_base=ruta_base)
-    # -> C:\\...\\BlackRiders_Archivos\\Compras\\Octubre 2026\\20123456789 - PROVEEDOR\\Facturas\\archivo.pdf
+    # -> C:\\...\\Archivos_control_evento\\Compras\\Octubre 2026\\20123456789 - PROVEEDOR\\Facturas\\archivo.pdf
 """
 import os
 import re

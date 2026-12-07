@@ -437,6 +437,7 @@ PROMPT = (
     '- "recargo_consumo": importe del recargo al consumo si está impreso, si no 0.\n'
     '- "retencion": importe de la retención (recibo por honorarios), si no 0.\n'
     '- "retencion_porcentaje": 8 si el recibo por honorarios indica retención del 8%, si no 0.\n'
+    '- "neto_recibido": importe del "Total Neto Recibido" en un recibo por honorarios, si no 0.\n'
     '- "moneda": "PEN" o "USD".\n'
     '- "confianza": número de 0 a 1 con tu seguridad en la lectura.\n'
     "Reglas obligatorias:\n"
@@ -452,6 +453,11 @@ PROMPT = (
     "- Si el N° de documento empieza con 'E' o el documento dice «RECIBO POR HONORARIOS», "
     "el tipo es \"recibo_honorarios\", aunque tenga una tabla que parezca factura. En un "
     "recibo por honorarios el IGV es 0.\n"
+    "- En un recibo por honorarios, el rótulo impreso «Retención (8%) I.R.» NO significa que "
+    "se haya retenido. Usa el importe de esa línea: si dice S/ 0.00 (o «(0.00)»), la retención "
+    "es 0 y el tipo es «Recibo por Honorarios (Sin Retención)»; si el importe es mayor a 0, "
+    "la retención es 8%. También puedes comparar el «Total Neto Recibido» con el «Total por "
+    "honorarios».\n"
     "- No confundas el número de resolución de autorización, el código de barras ni el N° de orden "
     "con el N° del comprobante."
 )
@@ -682,7 +688,16 @@ def _tipo_programa(crudo, numero, texto_ocr=""):
     )
     if es_recibo_honorarios:
         retencion = _monto(crudo.get("retencion"))
-        if retencion > 0 or "8" in str(crudo.get("retencion_porcentaje") or ""):
+        neto = _monto(crudo.get("neto_recibido"))
+        total_rh = _monto(crudo.get("total"))
+        # 🧾 El formato del RH trae impreso «Retención (8%) I.R.» aunque el
+        #    importe sea 0.00. La retención real se reconoce por el importe
+        #    retenido o por la diferencia entre el total y el neto recibido.
+        if retencion <= 0 and neto > 0 and total_rh > 0:
+            diferencia = round(total_rh - neto, 2)
+            if diferencia > 0.01:
+                retencion = diferencia
+        if retencion > 0:
             return "Recibo por Honorarios (8% Retención)"
         return "Recibo por Honorarios (Sin Retención)"
     if "boleta" in tipo or numero_txt.startswith("B"):

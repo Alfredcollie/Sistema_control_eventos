@@ -216,10 +216,34 @@ def _cerca(fechas, fecha, ventana_dias, excluir=None):
     return total
 
 
+def _alias_coincide(desc_banco, desc_sistema, alias):
+    """¿Estas dos descripciones ya se emparejaron antes (alias aprendido)?
+
+    'alias' es una colección de pares de TEXTO (banco, sistema); se comparan por
+    palabras útiles: se considera coincidencia cuando todas las palabras del alias
+    están contenidas en la descripción nueva (tolera fechas/números añadidos)."""
+    if not alias:
+        return False
+    pb = set(normalizar_texto(desc_banco))
+    ps = set(normalizar_texto(desc_sistema))
+    if not pb or not ps:
+        return False
+    for par in alias:
+        try:
+            texto_b, texto_s = par
+        except Exception:
+            continue
+        ab = set(normalizar_texto(texto_b))
+        asis = set(normalizar_texto(texto_s))
+        if ab and asis and ab.issubset(pb) and asis.issubset(ps):
+            return True
+    return False
+
+
 def proponer(movimientos_banco, asientos, ventana_dias=DIAS_DESFASE_POR_DEFECTO,
              tolerancia=TOLERANCIA_IMPORTE, comision=0.0, tope_comision=10.0,
              es_banco_app_grifo=False, desfase_app_grifo=0,
-             tolerancia_app_grifo=1, rechazos=None):
+             tolerancia_app_grifo=1, rechazos=None, alias=None):
     """Devuelve las propuestas de conciliación (sin escribir nada).
 
     Reglas aprobadas:
@@ -231,6 +255,9 @@ def proponer(movimientos_banco, asientos, ventana_dias=DIAS_DESFASE_POR_DEFECTO,
     • La tolerancia ± del App Grifo solo genera sugerencia, nunca automático.
     • `rechazos` es un set de (tabla, id_asiento, fecha_banco, monto_banco) que
       el usuario deshizo y no debe volver a proponerse solo.
+    • `alias` son las equivalencias de descripciones que el usuario ya confirmó
+      (memoria de emparejamientos). Sólo suman puntaje para ELEGIR mejor entre
+      candidatos: nunca convierten una propuesta en automática.
     """
     try:
         ventana_dias = max(0, int(ventana_dias))
@@ -260,6 +287,7 @@ def proponer(movimientos_banco, asientos, ventana_dias=DIAS_DESFASE_POR_DEFECTO,
             "desc_digitos": _solo_digitos(m.get("descripcion")),
             "m": m,
         })
+    alias = set(alias or ())
     for j, a in enumerate(asientos):
         asis.append({
             "i": j, "fecha": normalizar_fecha(a.get("fecha")),
@@ -332,6 +360,9 @@ def proponer(movimientos_banco, asientos, ventana_dias=DIAS_DESFASE_POR_DEFECTO,
                 "con_comision": con_comision, "diferencia": diferencia,
                 "sim": similitud_nombres(mv["m"].get("descripcion"),
                                          as_["m"].get("descripcion")),
+                # 🔗 ¿Estas dos descripciones ya se emparejaron antes?
+                "alias_ok": _alias_coincide(mv["m"].get("descripcion"),
+                                            as_["m"].get("descripcion"), alias),
                 "rivales_sis": rivales_sis, "rivales_banco": rivales_banco,
                 "dup_dia_sis": dup_dia_sis, "dup_dia_banco": dup_dia_banco,
             })
@@ -356,6 +387,10 @@ def proponer(movimientos_banco, asientos, ventana_dias=DIAS_DESFASE_POR_DEFECTO,
         else:
             puntos += 8
         puntos += int(round(min(1.0, max(0.0, c["sim"])) * 20))
+        if c["alias_ok"]:
+            # 🔗 Descripciones ya emparejadas antes: refuerza la elección (nunca
+            #    la vuelve automática; el tope con rivales se sigue aplicando).
+            puntos += 15
         if c["ref_ok"]:
             puntos += 10
         if c["rivales_sis"] or c["rivales_banco"]:
@@ -387,8 +422,11 @@ def proponer(movimientos_banco, asientos, ventana_dias=DIAS_DESFASE_POR_DEFECTO,
             c["puntaje"] = 100 if c["seguro"] else min(99, puntos)
 
     # Se asignan primero las coincidencias seguras y después las de mayor puntaje.
+    # 🔗 Entre candidatos empatados, el alias aprendido pesa más que un día de
+    #    diferencia: es evidencia de que esas descripciones ya se emparejaron antes.
     candidatos.sort(key=lambda c: (0 if c["seguro"] else 1, -c["puntaje"],
-                                   c["dias"], -c["sim"], c["as"]["i"]))
+                                   0 if c.get("alias_ok") else 1, c["dias"],
+                                   -c["sim"], c["as"]["i"]))
 
     por_mov = {}
     for c in candidatos:
@@ -401,7 +439,9 @@ def proponer(movimientos_banco, asientos, ventana_dias=DIAS_DESFASE_POR_DEFECTO,
             continue
         rivales = max(c["rivales_sis"], c["rivales_banco"])
         if c["con_comision"]:
-            estado = "CONCILIADO CON DIFERENCIA"
+            # 🔒 REGLA: importes distintos NO se concilian solos. Se muestra como
+            #    propuesta para que el usuario la apruebe a mano (nunca automática).
+            estado = "PROPUESTA: DIFERENCIA DE COMISIÓN"
             confianza = c["puntaje"]
             if rivales:
                 confianza = min(confianza, 75)
@@ -419,10 +459,14 @@ def proponer(movimientos_banco, asientos, ventana_dias=DIAS_DESFASE_POR_DEFECTO,
         if rivales:
             observacion = ("El importe se repite %d vez/veces en el período: "
                            "revise cuál corresponde." % rivales)
+        if c.get("alias_ok"):
+            observacion = ((observacion + " ").strip() +
+                           "🔗 Estas mismas descripciones ya se emparejaron antes "
+                           "(alias aprendido), así que este candidato tiene prioridad.")
         if c["con_comision"]:
             extra = ("Diferencia de %s entre el banco y el sistema: puede ser la "
-                     "comisión del banco o un redondeo. Revise el comprobante antes "
-                     "de aprobar." % ("%.2f" % c["diferencia"]))
+                     "comisión del banco o un redondeo. NO se concilia sola: debe "
+                     "aprobarla a mano (revise el comprobante)." % ("%.2f" % c["diferencia"]))
             observacion = (observacion + " " + extra).strip()
         propuestas.append({
             "i_banco": mv["i"], "i_asiento": as_["i"],
@@ -446,6 +490,7 @@ def proponer(movimientos_banco, asientos, ventana_dias=DIAS_DESFASE_POR_DEFECTO,
             "tabla_asiento": str(as_["m"].get("tabla") or ""),
             "ref_ok": c["ref_ok"],
             "ref_unica": c["ref_unica"],
+            "alias_ok": bool(c.get("alias_ok")),
             "nivel": (2 if (es_banco_app_grifo and c["seguro"]) else
                       (1 if (c["seguro"] and c["dias"] == 0) else
                        (3 if c["ref_ok"] else (2 if c["con_comision"] else 2)))),
@@ -462,13 +507,14 @@ def proponer(movimientos_banco, asientos, ventana_dias=DIAS_DESFASE_POR_DEFECTO,
                 for otro in por_mov.get(mv["i"], [c])
             ],
             "reglas": ("importe %s; mismo banco, cuenta y moneda; sentido igual; "
-                       "desfase %d día(s); misma fecha: %s; importe único: %s%s"
+                       "desfase %d día(s); misma fecha: %s; importe único: %s%s%s"
                        % ("+ comisión" if c["con_comision"] else "exacto",
                           c["dias"], "sí" if c["dias"] == 0 else "no",
                           "sí" if not rivales else "no",
-                          "; N° de operación coincide" if c["ref_ok"] else "")),
+                          "; N° de operación coincide" if c["ref_ok"] else "",
+                          "; 🔗 alias aprendido" if c.get("alias_ok") else "")),
             "observacion": observacion,
-            "accion_sugerida": ("Revisar la comisión y aprobar" if c["con_comision"]
+            "accion_sugerida": ("Revisar la comisión y aprobar a mano" if c["con_comision"]
                                 else ("Revisar y aprobar" if not rivales
                                       else "Elegir el movimiento correcto")),
         })
@@ -484,12 +530,15 @@ def resumen(propuestas, movimientos_banco, asientos):
     """Totales para el reporte (A-I del prompt)."""
     conciliados = [p for p in propuestas if p["estado"].startswith("CONCILIADO")]
     ambiguos = [p for p in propuestas if p["estado"] == "AMBIGUO"]
+    # 🔒 Con diferencia de importe (comisión): propuestas que NO son automáticas
+    con_diferencia = [p for p in propuestas if "DIFERENCIA DE COMISI" in p["estado"]]
     return {
         "movimientos_banco": len(movimientos_banco),
         "asientos": len(asientos),
         "propuestas": len(propuestas),
         "conciliables": len(conciliados),
         "ambiguos": len(ambiguos),
+        "con_diferencia": len(con_diferencia),
         "importe_conciliado": round(sum(p["importe_banco"] for p in conciliados), 2),
         "banco_sin_asiento": len(movimientos_banco) - len(propuestas),
         "asiento_sin_banco": len(asientos) - len(propuestas),

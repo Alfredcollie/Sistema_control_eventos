@@ -24,6 +24,7 @@ import re
 import json
 import shutil
 import calendar
+import unicodedata
 import sys
 import subprocess
 import tempfile
@@ -925,22 +926,25 @@ def _dias_entre_fechas(fecha_a, fecha_b):
     return abs((fa - fb).days)
 
 
-def _monto_coincide_banco(monto_banco, monto_asiento, comision=0.0):
-    """¿El importe del asiento corresponde a la línea del banco?
+# 🔒 Regla de conciliación: el IMPORTE debe ser idéntico (al céntimo); sólo las
+#    FECHAS tienen tolerancia (días). La comisión que el banco cobra en la misma
+#    línea ya NO se acepta aquí: esos casos quedan como propuesta para aprobarlos
+#    a mano desde «🧠 Conciliar inteligente».
+EPSILON_IMPORTE = 0.005
 
-    Acepta el mismo importe o el importe del sistema + la comisión que el banco
-    muestra incluida en una sola línea (ej.: 1,200.00 + 4.80 = 1,204.80).
+
+def _monto_coincide_banco(monto_banco, monto_asiento, comision=0.0):
+    """¿El importe del asiento es IGUAL al de la línea del banco (al céntimo)?
+
+    'comision' se mantiene por compatibilidad con las llamadas existentes, pero
+    ya no se usa: la comisión no convierte un importe distinto en coincidente.
     """
     try:
         bm = float(monto_banco)
         mm = float(monto_asiento)
     except (TypeError, ValueError):
         return False
-    if abs(bm - mm) <= 0.02:
-        return True
-    if bm * mm > 0 and abs(abs(bm) - abs(mm) - float(comision or 0)) <= 0.02:
-        return True
-    return False
+    return abs(bm - mm) <= EPSILON_IMPORTE
 
 
 def _es_duplicado_manual_claro(asiento, linea, principal=None, comision=0.0):
@@ -953,6 +957,12 @@ def _es_duplicado_manual_claro(asiento, linea, principal=None, comision=0.0):
     """
     if str((asiento or {}).get("origen", "")) != "manual":
         return False
+    # 🚫 Los asientos AGREGADOS DESDE EL ESTADO DE CUENTA (tabla='estado_cuenta') no
+    #    son duplicados: SON la propia línea del banco, que el usuario registró
+    #    porque no estaba en el sistema. Marcarlos como duplicado inducía a borrar
+    #    un movimiento real.
+    if str((asiento or {}).get("tabla", "") or "") == "estado_cuenta":
+        return False
     # 🚫 Manual contra manual: no se considera duplicado. Los asientos manuales
     #    agregados desde el estado de cuenta son movimientos propios del usuario.
     if principal is not None and str(principal.get("origen", "")) == "manual":
@@ -960,16 +970,124 @@ def _es_duplicado_manual_claro(asiento, linea, principal=None, comision=0.0):
     if (_norm_texto(asiento.get("descripcion"))
             == _norm_texto((linea or {}).get("descripcion"))):
         return True
-    if principal is None or not str(principal.get("origen", "")).startswith("s:"):
-        return False
+    # 🔒 Con la regla de importes exactos ya no se acepta la variante
+    #    «principal + comisión»: si no coincide la descripción, no se propone
+    #    borrar nada (mejor dejar un sobrante visible que borrar un movimiento real).
+    return False
+
+
+# =========================================================
+# 🔗 MEMORIA DE ALIAS (emparejamientos que el usuario confirmó)
+# =========================================================
+# Cuando el usuario aprueba un emparejamiento banco ↔ sistema se guarda la
+# equivalencia de las descripciones (ej.: «CONSUMO POS E S ORRANTIA» =
+# «Pago COESTI S.A E/S ORRANTIA»). En los meses siguientes el motor inteligente
+# reconoce ese mismo proveedor aunque el banco lo escriba distinto.
+# ⚠️ NUNCA concilia solo: únicamente mejora/ordena la propuesta, que se sigue
+#    aprobando a mano (o por la regla exacta de fecha + importe de siempre).
+_ALIAS_TABLA_LISTA = False
+
+
+def _alias_crear_tabla(cursor):
+    """Crea la tabla de alias si no existe (idempotente)."""
+    global _ALIAS_TABLA_LISTA
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS conciliacion_alias (
+            id SERIAL PRIMARY KEY,
+            banco VARCHAR(255) DEFAULT '',
+            cuenta VARCHAR(255) DEFAULT '',
+            texto_banco VARCHAR(255) DEFAULT '',
+            texto_sistema VARCHAR(255) DEFAULT '',
+            veces INTEGER DEFAULT 1,
+            creado VARCHAR(20) DEFAULT '',
+            actualizado VARCHAR(20) DEFAULT ''
+        )
+    """)
     try:
-        return (abs(abs(float(asiento.get("monto") or 0))
-                    - abs(float((linea or {}).get("monto") or 0))) <= 0.02
-                and abs(abs(float((linea or {}).get("monto") or 0))
-                        - abs(float(principal.get("monto") or 0))
-                        - float(comision or 0)) <= 0.02)
-    except (TypeError, ValueError):
-        return False
+        cursor.execute("""CREATE UNIQUE INDEX IF NOT EXISTS conciliacion_alias_uq
+                          ON conciliacion_alias (banco, cuenta, texto_banco, texto_sistema)""")
+    except Exception:
+        pass
+    _ALIAS_TABLA_LISTA = True
+
+
+def alias_normalizar(texto):
+    """Clave de comparación: minúsculas, sin tildes, sin signos y espacios simples."""
+    base = unicodedata.normalize("NFKD", str(texto or ""))
+    base = base.encode("ascii", "ignore").decode()
+    base = re.sub(r"[^A-Za-z0-9 ]+", " ", base).lower()
+    return re.sub(r"\s+", " ", base).strip()
+
+
+def cargar_alias_conciliacion(banco=None):
+    """{(texto_banco, texto_sistema)} aprendidos para este banco/cuenta."""
+    if isinstance(banco, dict):
+        nombre, cuenta = str(banco.get("banco", "") or ""), str(banco.get("cuenta", "") or "")
+    else:
+        nombre, cuenta = str(banco or ""), ""
+    conn = conectar_db(silencioso=True)
+    if not conn:
+        return set()
+    try:
+        with conn.cursor() as c:
+            if not _ALIAS_TABLA_LISTA:
+                _alias_crear_tabla(c)
+                conn.commit()
+            c.execute("""SELECT texto_banco, texto_sistema FROM conciliacion_alias
+                         WHERE UPPER(COALESCE(banco, '')) = UPPER(%s)
+                           AND (%s = '' OR COALESCE(cuenta, '') IN (%s, ''))""",
+                      (nombre, cuenta, cuenta))
+            return {(str(b or ""), str(s or "")) for b, s in c.fetchall() if b and s}
+    except Exception as error:
+        print("[Conciliación] alias (leer):", error)
+        return set()
+    finally:
+        liberar_conexion(conn)
+
+
+def aprender_alias_cursor(cursor, banco_nombre, cuenta, texto_banco, texto_sistema):
+    """Guarda (o refuerza) la equivalencia de descripciones. Devuelve True si guardó."""
+    nb, ns = alias_normalizar(texto_banco), alias_normalizar(texto_sistema)
+    if len(nb) < 4 or len(ns) < 4 or nb == ns:
+        return False        # descripciones vacías, demasiado cortas o idénticas
+    if not _ALIAS_TABLA_LISTA:
+        try:
+            _alias_crear_tabla(cursor)
+        except Exception:
+            pass
+    hoy = datetime.now().strftime("%Y-%m-%d")
+    cursor.execute("""UPDATE conciliacion_alias
+                      SET veces = COALESCE(veces, 0) + 1, actualizado = %s
+                      WHERE UPPER(COALESCE(banco, '')) = UPPER(%s)
+                        AND COALESCE(cuenta, '') = %s
+                        AND texto_banco = %s AND texto_sistema = %s""",
+                   (hoy, str(banco_nombre or ""), str(cuenta or ""), nb, ns))
+    if cursor.rowcount:
+        return True
+    cursor.execute("""INSERT INTO conciliacion_alias
+                      (banco, cuenta, texto_banco, texto_sistema, veces, creado, actualizado)
+                      VALUES (%s, %s, %s, %s, 1, %s, %s)""",
+                   (str(banco_nombre or ""), str(cuenta or ""), nb, ns, hoy, hoy))
+    return True
+
+
+def _linea_coincide_exacta(asiento, lineas, usados):
+    """Índice de una línea del banco con la MISMA FECHA e IMPORTE (±0.02), o None.
+
+    Sirve para reservar primero las coincidencias exactas: una línea que coincide
+    exactamente con un asiento no debe quedarle a otro asiento del mismo importe
+    pero de otra fecha (eso generaba falsos «duplicados»)."""
+    for j, linea in enumerate(lineas):
+        if j in usados:
+            continue
+        if _dias_entre_fechas(asiento.get("fecha"), linea.get("fecha")) != 0:
+            continue
+        try:
+            if abs(float(linea.get("monto") or 0) - float(asiento.get("monto") or 0)) <= EPSILON_IMPORTE:
+                return j
+        except (TypeError, ValueError):
+            continue
+    return None
 
 
 def _mejor_linea_banco(asiento, lineas, usados, comision=0.0, solo_usadas=False):
@@ -989,7 +1107,7 @@ def _mejor_linea_banco(asiento, lineas, usados, comision=0.0, solo_usadas=False)
         exacto_fecha = (dias == 0)
         try:
             exacto_monto = abs(float(linea.get("monto") or 0)
-                              - float(asiento.get("monto") or 0)) <= 0.02
+                              - float(asiento.get("monto") or 0)) <= EPSILON_IMPORTE
         except (TypeError, ValueError):
             exacto_monto = False
         categoria = 0 if (exacto_fecha and exacto_monto) else (
@@ -1020,7 +1138,20 @@ def emparejar_asientos_banco(asientos, lineas, comision=0.0):
     usados = set()
     match = {}
     duplicados = []
+    pendientes = []
+    # 🎯 PRIMERA PASADA — coincidencias EXACTAS (misma fecha e importe), en orden de
+    #    prioridad. Ejemplo real: si el sistema tiene un pago de 6.02 del día 25 y el
+    #    usuario agregó del estado de cuenta el consumo de 6.02 del día 27, la línea
+    #    del 27 es de ESE consumo (coincide exacto) y no debe llevársela el pago del 25.
     for i in orden:
+        j = _linea_coincide_exacta(asientos[i], lineas, usados)
+        if j is not None:
+            usados.add(j)
+            match[i] = j
+        else:
+            pendientes.append(i)
+    # 🔎 SEGUNDA PASADA — el resto, con la tolerancia de fechas y comisión
+    for i in pendientes:
         j = _mejor_linea_banco(asientos[i], lineas, usados, comision)
         if j is not None:
             usados.add(j)
@@ -4646,6 +4777,10 @@ class ModuloBancoApp:
         ctk.CTkButton(f_btns3, text="🔍 Diferencias por asiento", width=210,
                       font=(FAMILIA, 12, "bold"), fg_color="#8e44ad", hover_color="#6c3483",
                       command=self.mostrar_diferencias_importe).pack(side="left", padx=4)
+        # 🔗 Memoria de emparejamientos ya confirmados (sólo ayudan a proponer)
+        ctk.CTkButton(f_btns3, text="🔗 Alias aprendidos", width=180,
+                      font=(FAMILIA, 12, "bold"), fg_color="#2e86c1", hover_color="#21618c",
+                      command=self.mostrar_alias_aprendidos).pack(side="left", padx=4)
 
         # 🧹 Limpieza de la conciliación (sin tocar los movimientos de origen)
         f_btns4 = ctk.CTkFrame(self.tab_conciliacion, fg_color="transparent")
@@ -4890,6 +5025,13 @@ class ModuloBancoApp:
         desfase_grifo, tolerancia_grifo = (self._parametros_app_grifo()
                                            if es_app_grifo else (0, 0))
         rechazos = self._cargar_rechazos(banco)
+        # 🔗 Equivalencias de descripciones que el usuario ya confirmó en meses
+        #    anteriores: sólo ayudan a elegir/priorizar la propuesta.
+        try:
+            alias_aprendidos = cargar_alias_conciliacion(banco)
+        except Exception as error:
+            print("[Conciliación] alias:", error)
+            alias_aprendidos = set()
         movs = getattr(self, "movimientos_pdf", None) or []
         if not movs:
             try:
@@ -5036,7 +5178,8 @@ class ModuloBancoApp:
                         es_banco_app_grifo=es_app_grifo,
                         desfase_app_grifo=desfase_grifo,
                         tolerancia_app_grifo=tolerancia_grifo,
-                        rechazos=rechazos)
+                        rechazos=rechazos,
+                        alias=alias_aprendidos)
                 except Exception as error:
                     estado["error"] = str(error)
 
@@ -5453,6 +5596,7 @@ class ModuloBancoApp:
                 "id": fila[0], "fecha": fila[1], "monto": float(fila[2] or 0),
                 "origen": origen, "estado": str(fila[4] or ""),
                 "descripcion": str(fila[5] or ""), "numero": str(fila[6] or ""),
+                "tabla": str(fila[7] or ""),
                 "id_gasto_compras": int(fila[9] or 0),
                 "_prioridad": self._prioridad_asiento(origen, fila[4]),
                 "_raw": fila,
@@ -6522,10 +6666,13 @@ class ModuloBancoApp:
         if conn_as:
             try:
                 with conn_as.cursor() as cur_as:
+                    # 🔎 Se aceptan también los asientos SIN cuenta (muchos se
+                    #    crearon solo con el banco): antes quedaban fuera de la lista
+                    #    y la columna decía «ninguno» aunque el asiento existiera.
                     cur_as.execute("""SELECT fecha, monto, COALESCE(origen,''), COALESCE(estado,'')
                                       FROM conciliacion_bancaria
                                       WHERE UPPER(COALESCE(banco,'')) = UPPER(%s)
-                                        AND COALESCE(cuenta,'') = %s""",
+                                        AND COALESCE(cuenta,'') IN (%s, '')""",
                                    (banco.get("banco", ""), banco.get("cuenta", "") or ""))
                     for _f, _mo, _or, _es in cur_as.fetchall():
                         asientos_por_importe.setdefault(
@@ -7609,6 +7756,16 @@ class ModuloBancoApp:
                      propuesta["confianza"], propuesta["reglas"],
                      propuesta.get("observacion", ""), propuesta.get("accion_sugerida", ""),
                      origen or "manual", "", datetime.now().strftime("%Y-%m-%d %H:%M"), True))
+                # 🔗 MEMORIA: al aprobar el emparejamiento se guarda la equivalencia
+                #    de descripciones (banco ↔ sistema) para los próximos meses.
+                if decision == "APROBADO":
+                    try:
+                        aprender_alias_cursor(
+                            c, propuesta.get("banco", ""), propuesta.get("cuenta", ""),
+                            propuesta.get("descripcion_banco", ""),
+                            propuesta.get("descripcion_contable", ""))
+                    except Exception as _e_alias:
+                        print("[Conciliación] alias (aprender):", _e_alias)
             conn.commit()
             try:
                 if buffer_banco is not None:
@@ -9369,27 +9526,21 @@ class ModuloBancoApp:
         def _emparejar_todos(lista, usados=None):
             """Empareja una lista con bank_movs en 3 pasadas.
 
-            Pasada 1: misma fecha + mismo monto (exacto).
+            Pasada 1: misma fecha + MISMO MONTO (al céntimo).
             Pasada 2: mismo monto con fecha cercana (hasta 31 días): el sistema
                       suele registrar el pago en otra fecha que el banco.
             Pasada 3: monto único en cualquier fecha.
-            Se admite además que la línea del banco sea el principal del sistema
-            MÁS la comisión interbancaria (el banco las muestra juntas:
-            579.91 + 4.80 = 584.71). Se compara por pasadas para que un movimiento
-            con fecha exacta no pierda su línea a manos de otro con igual monto.
+            🔒 REGLA: el importe tiene que ser IGUAL; sólo las fechas tienen
+            tolerancia. Ya NO se acepta «principal + comisión» (579.91 + 4.80):
+            esos casos quedan como sobrante/faltante y se aprueban a mano desde
+            «🧠 Conciliar inteligente».
             """
             def _coincide(b, m):
+                # 🔒 Importe IGUAL al céntimo (sin la comisión del banco)
                 try:
-                    bm = float(b["monto"])
-                    mm = float(m["monto"])
+                    return abs(float(b["monto"]) - float(m["monto"])) <= EPSILON_IMPORTE
                 except Exception:
                     return False
-                if abs(bm - mm) <= 0.02:
-                    return True                    # mismo importe (tolera 2 céntimos)
-                # El banco cobra la comisión junto con el principal
-                if bm * mm > 0 and abs(abs(bm) - abs(mm) - comision_bancaria) <= 0.02:
-                    return True
-                return False
 
             if usados is None:
                 usados = set()
@@ -9411,16 +9562,6 @@ class ModuloBancoApp:
                     if sf and normalizar_fecha(b["fecha"]) == sf and _coincide_exacto(b, m):
                         usados.add(i); res[id(m)] = i; break
 
-            # Pasada 0b: misma fecha + importe con tolerancia (comisión/redondeo).
-            for m in lista:
-                if id(m) in res:
-                    continue
-                sf = normalizar_fecha(m["fecha"])
-                for i, b in enumerate(bank_movs):
-                    if i in usados:
-                        continue
-                    if sf and normalizar_fecha(b["fecha"]) == sf and _coincide(b, m):
-                        usados.add(i); res[id(m)] = i; break
             # Pasada 2a: fecha cercana + importe EXACTO.
             for m in lista:
                 if id(m) in res:
@@ -9439,23 +9580,6 @@ class ModuloBancoApp:
                     if cands[0][0] <= 31:
                         usados.add(cands[0][1]); res[id(m)] = cands[0][1]
 
-            # Pasada 2b: fecha cercana + importe con tolerancia.
-            for m in lista:
-                if id(m) in res:
-                    continue
-                sd = _a_date(normalizar_fecha(m["fecha"]))
-                cands = []
-                for i, b in enumerate(bank_movs):
-                    if i in usados:
-                        continue
-                    if _coincide(b, m):
-                        bd = _a_date(normalizar_fecha(b["fecha"]))
-                        if sd and bd:
-                            cands.append((abs((bd - sd).days), i))
-                if cands:
-                    cands.sort()
-                    if cands[0][0] <= 31:
-                        usados.add(cands[0][1]); res[id(m)] = cands[0][1]
             for m in lista:
                 if id(m) in res:
                     continue
@@ -10458,6 +10582,12 @@ class ModuloBancoApp:
                 f["estado"] = "conciliado"
                 guardados += 1
         self.refrescar_tree()
+        # 🔗 Si en la selección iba el par (sistema + su línea del banco) con el
+        #    mismo importe, se aprende la equivalencia de descripciones.
+        try:
+            self._aprender_alias_de_seleccion(filas, banco)
+        except Exception as error:
+            print("[Conciliación] alias de la selección:", error)
         # 🔄 Volver a calcular el cruce y el aviso naranja: antes solo se pintaba
         #    la fila de verde y los contadores/estado quedaban viejos.
         try:
@@ -10478,6 +10608,153 @@ class ModuloBancoApp:
             messagebox.showinfo("Conciliación",
                                 f"{len(filas)} movimiento(s) conciliado(s) y guardados.",
                                 parent=self.parent_frame)
+
+    def _aprender_alias_de_seleccion(self, filas, banco):
+        """Aprende la equivalencia descripción_banco ↔ descripción_sistema.
+
+        Se usa cuando el usuario selecciona a la vez el movimiento del sistema y su
+        línea del estado de cuenta (mismo importe). Devuelve cuántos aprendió.
+        """
+        if not banco or not filas:
+            return 0
+        lado_sistema = [f for f in filas if str(f.get("origen") or "") == "sistema"]
+        lado_banco = [f for f in filas
+                      if str(f.get("origen") or "") in ("estado_cuenta", "manual")]
+        if not lado_sistema or not lado_banco:
+            return 0
+        aprendidos = 0
+        conn = conectar_db(silencioso=True)
+        if not conn:
+            return 0
+        try:
+            with conn.cursor() as c:
+                if not _ALIAS_TABLA_LISTA:
+                    _alias_crear_tabla(c)
+                for sys_f in lado_sistema:
+                    monto_s = abs(float(sys_f.get("monto") or 0))
+                    for ban_f in lado_banco:
+                        if abs(abs(float(ban_f.get("monto") or 0)) - monto_s) > 0.02:
+                            continue
+                        if aprender_alias_cursor(c, banco.get("banco", ""),
+                                                 banco.get("cuenta", ""),
+                                                 ban_f.get("descripcion", ""),
+                                                 sys_f.get("descripcion", "")):
+                            aprendidos += 1
+                        break
+                conn.commit()
+        except Exception as error:
+            print("[Conciliación] alias (selección):", error)
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            return 0
+        finally:
+            liberar_conexion(conn)
+        return aprendidos
+
+    def mostrar_alias_aprendidos(self):
+        """🔗 Ventana para ver y borrar los alias aprendidos del banco actual."""
+        banco = self.banco_seleccionado()
+        nombre = str((banco or {}).get("banco", "") or "")
+        cuenta = str((banco or {}).get("cuenta", "") or "")
+        conn = conectar_db(silencioso=True)
+        if not conn:
+            messagebox.showerror("Alias aprendidos", "Sin conexión a la base de datos.",
+                                 parent=self.parent_frame)
+            return
+        filas = []
+        try:
+            with conn.cursor() as c:
+                if not _ALIAS_TABLA_LISTA:
+                    _alias_crear_tabla(c)
+                    conn.commit()
+                c.execute("""SELECT id, COALESCE(texto_banco, ''), COALESCE(texto_sistema, ''),
+                                    COALESCE(veces, 1), COALESCE(actualizado, '')
+                             FROM conciliacion_alias
+                             WHERE UPPER(COALESCE(banco, '')) = UPPER(%s)
+                               AND (%s = '' OR COALESCE(cuenta, '') IN (%s, ''))
+                             ORDER BY veces DESC, actualizado DESC""",
+                          (nombre, cuenta, cuenta))
+                filas = c.fetchall()
+        except Exception as error:
+            print("[Conciliación] alias (lista):", error)
+        finally:
+            liberar_conexion(conn)
+
+        v = ctk.CTkToplevel(self.parent_frame)
+        v.title("🔗 Alias aprendidos · %s" % (nombre or "todos los bancos"))
+        v.geometry("1000x520")
+        try:
+            v.transient(self.parent_frame)
+        except Exception:
+            pass
+        traer_al_frente(v)
+        ctk.CTkLabel(v, text="🔗 Descripciones que el sistema ya reconoce", font=(FAMILIA, 15, "bold"),
+                     text_color="#1f538d").pack(pady=(12, 2))
+        ctk.CTkLabel(v, text="Se aprenden cuando apruebas un emparejamiento (🧠 Conciliar inteligente o "
+                             "✅ Conciliar Seleccionados con el par banco + sistema).\n"
+                             "Solo ayudan a PROPONER: nunca concilian solas. Puedes borrarlas cuando quieras.",
+                     font=(FAMILIA, 10, "italic"), text_color="#7f8c8d",
+                     justify="left").pack(padx=12, pady=(0, 6))
+
+        marco = ctk.CTkFrame(v)
+        marco.pack(fill="both", expand=True, padx=10, pady=(0, 8))
+        columnas = ("id", "texto_banco", "texto_sistema", "veces", "actualizado")
+        tabla = ttk.Treeview(marco, columns=columnas, show="headings", height=14)
+        for col, txt, ancho in (("id", "ID", 50), ("texto_banco", "Descripción del banco", 330),
+                                ("texto_sistema", "Descripción en el sistema", 330),
+                                ("veces", "Veces", 70), ("actualizado", "Actualizado", 100)):
+            tabla.heading(col, text=txt)
+            tabla.column(col, width=ancho, anchor="center" if col in ("id", "veces", "actualizado") else "w")
+        desplaz = ttk.Scrollbar(marco, orient="vertical", command=tabla.yview)
+        tabla.configure(yscrollcommand=desplaz.set)
+        tabla.pack(side="left", fill="both", expand=True)
+        desplaz.pack(side="right", fill="y")
+        for fila in filas:
+            tabla.insert("", "end", iid=str(fila[0]),
+                         values=(fila[0], fila[1], fila[2], fila[3], fila[4]))
+
+        if not filas:
+            ctk.CTkLabel(marco, text="(Todavía no hay alias aprendidos para este banco)",
+                         font=(FAMILIA, 11, "italic"), text_color="#7f8c8d").pack(pady=20)
+
+        pie = ctk.CTkFrame(v, fg_color="transparent")
+        pie.pack(fill="x", padx=10, pady=(0, 10))
+
+        def borrar_seleccion():
+            seleccion = tabla.selection()
+            if not seleccion:
+                return messagebox.showinfo("Alias aprendidos",
+                                           "Seleccione uno o más alias para borrar.", parent=v)
+            if not messagebox.askyesno("Alias aprendidos",
+                                       "¿Borrar %d alias? El sistema volverá a proponer "
+                                       "esos emparejamientos como antes." % len(seleccion),
+                                       parent=v):
+                return
+            conn2 = conectar_db(silencioso=True)
+            if not conn2:
+                return
+            try:
+                with conn2.cursor() as c2:
+                    c2.execute("DELETE FROM conciliacion_alias WHERE id = ANY(%s)",
+                               ([int(x) for x in seleccion],))
+                conn2.commit()
+                registrar_auditoria(self.usuario_activo, "Banco",
+                                    "Borró %d alias de conciliación" % len(seleccion))
+            except Exception as error:
+                print("[Conciliación] alias (borrar):", error)
+            finally:
+                liberar_conexion(conn2)
+            v.destroy()
+            self.mostrar_alias_aprendidos()
+
+        ctk.CTkButton(pie, text="🗑️ Borrar seleccionados", width=190, height=34,
+                      font=(FAMILIA, 11, "bold"), fg_color="#c0392b", hover_color="#96281b",
+                      command=borrar_seleccion).pack(side="left")
+        ctk.CTkButton(pie, text="Cerrar", width=110, height=34, font=(FAMILIA, 11),
+                      fg_color="#7f8c8d", hover_color="#606b6b",
+                      command=v.destroy).pack(side="right")
 
     @staticmethod
     def _clave_conciliado(origen, tabla, idm, fecha, monto, descripcion):

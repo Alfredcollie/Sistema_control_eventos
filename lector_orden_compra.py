@@ -96,6 +96,41 @@ def _redondear(valor):
     return round(float(valor or 0.0) + 0.0, 2)
 
 
+def _normalizar_totales_oc(subtotal, igv, total, igv_pct):
+    """Conserva el redondeo impreso y corrige solo los separadores mal leídos."""
+    try:
+        sub = float(subtotal or 0.0)
+        ig = float(igv or 0.0)
+        tot = float(total or 0.0)
+    except (TypeError, ValueError):
+        sub = ig = tot = 0.0
+    tasa = float(igv_pct or 18.0)
+
+    if sub > 0 and tot > 0 and tot < sub:
+        for factor in (1000.0, 100.0, 10.0):
+            t2, i2 = tot * factor, ig * factor
+            if t2 >= sub and abs((sub + i2) - t2) <= 0.10:
+                tot, ig = t2, i2
+                break
+        else:
+            ig = _redondear(sub * tasa / 100.0)
+            tot = _redondear(sub + ig)
+
+    if sub > 0 and ig > 0 and tot > 0 and abs((sub + ig) - tot) <= 0.10:
+        if abs(sub - (tot - ig)) <= 0.05:
+            sub = _redondear(tot - ig)
+        return _redondear(sub), _redondear(ig), _redondear(tot)
+
+    if sub > 0:
+        ig = _redondear(sub * tasa / 100.0)
+        return _redondear(sub), ig, _redondear(sub + ig)
+
+    if sub <= 0 and tot > 0 and ig > 0 and tot > ig:
+        return _redondear(tot - ig), _redondear(ig), _redondear(tot)
+
+    return _redondear(sub), _redondear(ig), _redondear(tot)
+
+
 # =========================================================
 # FECHA
 # =========================================================
@@ -610,6 +645,10 @@ def parsear_orden_compra(texto, tablas=None, igv_pct=18.0):
             igv = _redondear(total - subtotal)
         else:
             total = _redondear(subtotal + igv)
+
+    # Conservar el redondeo impreso (3,966.06 / 25,999.66) y corregir solo
+    # los separadores de miles mal leídos o los datos incompletos.
+    subtotal, igv, total = _normalizar_totales_oc(subtotal, igv, total, igv_pct)
 
     return {
         "numero_oc": _numero_oc_desde_texto(texto),

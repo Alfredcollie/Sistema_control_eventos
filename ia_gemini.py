@@ -422,6 +422,8 @@ PROMPT = (
     "Devuelve SOLO un JSON válido, sin markdown ni texto adicional, con estas "
     "claves exactas:\n"
     '- "tipo": "factura", "boleta", "recibo_honorarios", "nota_credito" u "otro".\n'
+    '- "titulo": título literal del documento (ej. "FACTURA ELECTRÓNICA", '
+    '"BOLETA DE VENTA", "RECIBO POR HONORARIOS"); si no se ve, "".\n'
     '- "serie": serie del documento tal como está impresa (ej. "F001", "B001", "E001").\n'
     '- "correlativo": número correlativo EXACTAMENTE como está impreso, sin agregar ceros (ej. "166").\n'
     '- "numero_documento": serie y correlativo juntos como están impresos (ej. "E001-166").\n'
@@ -433,11 +435,13 @@ PROMPT = (
     '- "total": importe TOTAL a pagar CON IGV incluido, número decimal (ej. 1180.00). Si no se ve, 0.\n'
     '- "subtotal": valor de venta SIN IGV, número decimal. Si no se ve, 0.\n'
     '- "igv": importe del IGV, número decimal. Si no se ve, 0.\n'
-    '- "igv_porcentaje": 18, 10.5 o 0, según el comprobante (restaurantes suelen usar 10.5).\n'
+    '- "igv_porcentaje": 18, 10.5, 10 o 0, según el comprobante (restaurantes pueden usar 10.5 o 10).\n'
     '- "recargo_consumo": importe del recargo al consumo si está impreso, si no 0.\n'
     '- "retencion": importe de la retención (recibo por honorarios), si no 0.\n'
     '- "retencion_porcentaje": 8 si el recibo por honorarios indica retención del 8%, si no 0.\n'
     '- "neto_recibido": importe del "Total Neto Recibido" en un recibo por honorarios, si no 0.\n'
+    '- "detraccion": importe de la detracción si está impreso (ej. 377.60), si no 0.\n'
+    '- "detraccion_porcentaje": 10 (o el % impreso) si el documento tiene detracción, si no 0.\n'
     '- "moneda": "PEN" o "USD".\n'
     '- "confianza": número de 0 a 1 con tu seguridad en la lectura.\n'
     "Reglas obligatorias:\n"
@@ -458,6 +462,15 @@ PROMPT = (
     "es 0 y el tipo es «Recibo por Honorarios (Sin Retención)»; si el importe es mayor a 0, "
     "la retención es 8%. También puedes comparar el «Total Neto Recibido» con el «Total por "
     "honorarios».\n"
+    "- En una factura, la tasa de IGV se deduce de los importes: IGV / subtotal. Si la tasa "
+    "es 10%, el tipo es «Factura (10% IGV)»; si es 10.5%, «Factura (10.5% IGV) Restaurantes»; "
+    "si es 18%, «Factura (18% IGV)». No asumas 10.5% solo porque el proveedor sea restaurante.\n"
+    "- El TÍTULO manda sobre el número: si el documento dice «FACTURA ELECTRÓNICA», es factura "
+    "aunque su número empiece con E. Solo es recibo por honorarios si el título dice «RECIBO "
+    "POR HONORARIOS» o si sus conceptos son honorarios.\n"
+    "- Si el documento muestra «Detracción» con un porcentaje (por ejemplo 10.00%) y un monto "
+    "(por ejemplo S/ 377.60), extrae ese porcentaje en \"detraccion_porcentaje\" y el monto en "
+    "\"detraccion\".\n"
     "- No confundas el número de resolución de autorización, el código de barras ni el N° de orden "
     "con el N° del comprobante."
 )
@@ -490,6 +503,9 @@ PROMPT_PAGO = (
     "- NO inventes datos. Si un campo no se ve, déjalo vacío o 0.\n"
     "- Si el comprobante muestra un «Total cobrado» que incluye la comisión, el monto es el "
     "importe transferido SIN la comisión y la comisión va aparte en \"comision\".\n"
+    "- Verifica la comisión: si ves «Comisión» y «Total cobrado», debe cumplirse "
+    "comisión = total cobrado - monto. Usa esa diferencia exacta y no confundas "
+    "la comisión con otros números pequeños del voucher.\n"
     "- Los montos van como número con punto decimal, sin símbolo de moneda ni comas de miles.\n"
     "- La fecha debe ser la de la OPERACIÓN, no la de impresión ni la de vencimiento.\n"
     "- El número de operación NO se completa con ceros: cópialo exactamente como está impreso.\n"
@@ -677,15 +693,38 @@ def _tipo_programa(crudo, numero, texto_ocr=""):
         es_restaurante = True
 
     numero_txt = str(numero or "").upper().strip()
-    # 🧾 El recibo por honorarios manda por el N° (serie E) o por el título.
-    #    La IA a veces lo confunde con factura porque trae una tabla parecida;
-    #    el prefijo E y el texto «RECIBO POR HONORARIOS» son señales fuertes.
-    es_recibo_honorarios = (
-        numero_txt.startswith("E")
-        or "honorario" in tipo
-        or "recibo por honorarios" in texto
-        or "recibo de honorarios" in texto
-    )
+    titulo = _sin_acentos(str(crudo.get("titulo") or "")).lower()
+    detraccion = _monto(crudo.get("detraccion"))
+    # 🧾 El TÍTULO manda sobre la serie: hay facturas con número E (ej. E001-410)
+    #    y también recibos por honorarios con serie E. La detracción solo existe
+    #    en facturas, así que también es una señal fuerte.
+    titulo_factura = "factura" in titulo
+    titulo_boleta = "boleta" in titulo
+    titulo_rh = ("honorario" in titulo
+                 or "recibo por honorarios" in titulo
+                 or "recibo de honorarios" in titulo)
+    # 📄 Si el texto real del PDF/OCR trae el título, manda sobre la IA.
+    texto_rh = ("recibo por honorarios" in texto
+                or "recibo de honorarios" in texto)
+    texto_factura = ("factura electronica" in texto or "factura" in texto)
+    if texto_rh:
+        titulo_rh, titulo_factura = True, False
+    elif texto_factura:
+        titulo_factura, titulo_rh = True, False
+    if titulo_rh:
+        es_recibo_honorarios = True
+    elif titulo_factura or titulo_boleta or detraccion > 0:
+        es_recibo_honorarios = False
+    elif ("honorario" in tipo
+          or "recibo por honorarios" in texto
+          or "recibo de honorarios" in texto):
+        es_recibo_honorarios = True
+    elif numero_txt.startswith("E"):
+        # Sin título y sin detracción: la serie E se trata como recibo por
+        # honorarios (comportamiento anterior para los RH escaneados).
+        es_recibo_honorarios = True
+    else:
+        es_recibo_honorarios = False
     if es_recibo_honorarios:
         retencion = _monto(crudo.get("retencion"))
         neto = _monto(crudo.get("neto_recibido"))
@@ -700,10 +739,23 @@ def _tipo_programa(crudo, numero, texto_ocr=""):
         if retencion > 0:
             return "Recibo por Honorarios (8% Retención)"
         return "Recibo por Honorarios (Sin Retención)"
-    if "boleta" in tipo or numero_txt.startswith("B"):
+    if "boleta" in tipo or numero_txt.startswith("B") or titulo_boleta:
+        # 🧾 Hay boletas con IGV (18%) y boletas sin IGV. Se decide por los
+        #    importes impresos, no solo por el título.
+        if igv > 0.01 or (base > 0 and igv > 0 and (igv / base) > 0.05):
+            return "Boleta (18% IGV)"
         return "Boleta (Sin IGV)"
-    if "factura" in tipo or numero_txt.startswith("F"):
-        if es_restaurante:
+    if "factura" in tipo or numero_txt.startswith("F") or titulo_factura or detraccion > 0:
+        # 🧮 La tasa real se deduce de los importes impresos (IGV / base), no
+        #    solo del rubro del proveedor: hay restaurantes con 10%, 10.5% o 18%.
+        tasa_doc = 0.0
+        if base > 0 and igv > 0:
+            tasa_doc = (igv / base) * 100.0
+        elif igv_pct > 0:
+            tasa_doc = igv_pct
+        if abs(tasa_doc - 10.0) <= 0.25:
+            return "Factura (10% IGV)"
+        if es_restaurante or abs(tasa_doc - 10.5) <= 0.6:
             return "Factura (10.5% IGV) Restaurantes"
         return "Factura (18% IGV)"
     return "Factura (18% IGV)"
@@ -719,8 +771,10 @@ def normalizar_datos(crudo, texto_ocr=""):
     subtotal = _monto(crudo.get("subtotal"))
     igv = _monto(crudo.get("igv"))
     recargo = _monto(crudo.get("recargo_consumo"))
-    es_factura = tipo_documento.startswith("Factura")
-    tasa = 0.105 if "10.5%" in tipo_documento else 0.18
+    es_factura = (tipo_documento.startswith("Factura")
+                  or (tipo_documento.startswith("Boleta") and "18%" in tipo_documento))
+    tasa = 0.105 if "10.5%" in tipo_documento else (
+        0.10 if "10%" in tipo_documento else 0.18)
 
     # 🧮 El programa calcula la base y el IGV a partir del TOTAL con IGV.
     if es_factura:
@@ -748,6 +802,9 @@ def normalizar_datos(crudo, texto_ocr=""):
     cliente = " ".join(str(crudo.get("cliente") or "").split()).strip()
     ruc_proveedor = re.sub(r"\D", "", str(crudo.get("ruc_proveedor") or ""))
     ruc_cliente = re.sub(r"\D", "", str(crudo.get("ruc_cliente") or ""))
+    titulo = " ".join(str(crudo.get("titulo") or "").split()).strip()
+    detraccion = _monto(crudo.get("detraccion"))
+    detraccion_pct = _monto(crudo.get("detraccion_porcentaje"))
     tipo_crudo = _sin_acentos(str(crudo.get("tipo") or "")).lower()
     no_soportado = "nota" in tipo_crudo or "credito" in tipo_crudo
 
@@ -763,6 +820,9 @@ def normalizar_datos(crudo, texto_ocr=""):
         "igv": round(igv, 2),
         "total": round(total, 2),
         "recargo": round(recargo, 2),
+        "titulo": titulo,
+        "detraccion": round(detraccion, 2),
+        "detraccion_porcentaje": round(detraccion_pct, 2),
         "moneda": str(crudo.get("moneda") or "PEN").strip().upper()[:3],
         "confianza": _monto(crudo.get("confianza")),
         "fuente": "IA Gemini",
@@ -807,10 +867,11 @@ def normalizar_pago(crudo, texto_ocr=""):
         "fuente": "IA Gemini",
         "texto": texto_ocr,
     }
-    # Si el voucher no imprime la comisión pero sí el «Total cobrado», la
-    # diferencia con el importe transferido es la comisión.
+    # 🧮 Si el voucher imprime «Total cobrado», la comisión SIEMPRE es la
+    #    diferencia con el monto transferido. Esto corrige lecturas erróneas
+    #    de la comisión (ej. 4.80 leído como 4.24) cuando el total es 112.56.
     try:
-        if (datos["comision"] <= 0 and datos["monto"] > 0
+        if (datos["monto"] > 0
                 and datos["total_cobrado"] > datos["monto"]):
             datos["comision"] = round(datos["total_cobrado"] - datos["monto"], 2)
     except Exception:
@@ -1146,8 +1207,8 @@ def leer_comprobante(ruta, config=None, max_paginas=3, cliente=None,
     return _cerrar(resultado)
 
 
-def leer_comprobante_pago(ruta, config=None, max_paginas=2, cliente=None,
-                          timeout_ms=25000, texto_ocr=""):
+def leer_comprobante_pago(ruta, config=None, max_paginas=1, cliente=None,
+                          timeout_ms=20000, texto_ocr=""):
     """Lee un comprobante de pago (transferencia, depósito, voucher) con Gemini.
 
     Devuelve fecha, monto SIN comisión, comisión y N° de operación normalizados.
@@ -1209,7 +1270,7 @@ def leer_comprobante_pago(ruta, config=None, max_paginas=2, cliente=None,
     errores = []
     mejor = None
     fallos_sin_datos = 0
-    deadline = time.time() + 30.0
+    deadline = time.time() + 24.0
 
     def _considerar(modelo, datos, crudo, texto, segundos):
         nonlocal mejor
@@ -1217,7 +1278,16 @@ def leer_comprobante_pago(ruta, config=None, max_paginas=2, cliente=None,
         if mejor is None or puntaje > mejor[0]:
             mejor = (puntaje, modelo, datos, crudo, texto, segundos)
 
-    for modelo in _modelos(cfg):
+    # ⚡ Para comprobantes de pago se prueba primero el modelo que respondió
+    #    bien y rápido en las pruebas reales; los 503 de los modelos lite no
+    #    deben consumir toda la espera.
+    modelos = list(_modelos(cfg))
+    preferido = "gemini-3.6-flash"
+    if preferido in modelos:
+        modelos.remove(preferido)
+    modelos.insert(0, preferido)
+
+    for modelo in modelos:
         if time.time() > deadline - 3:
             errores.append("tiempo máximo de lectura alcanzado")
             break
@@ -1259,6 +1329,11 @@ def leer_comprobante_pago(ruta, config=None, max_paginas=2, cliente=None,
         except Exception as e:
             detalle_error = str(e)
             errores.append("%s: %s" % (modelo, detalle_error[:180]))
+            # 503/UNAVAILABLE es saturación temporal del modelo: se pasa al
+            # siguiente sin gastar la lectura ni el tiempo de espera.
+            if any(marca in detalle_error.upper() for marca in (
+                    "503", "UNAVAILABLE", "HIGH DEMAND", "OVERLOADED")):
+                continue
             if any(marca in detalle_error.lower() for marca in (
                     "504", "deadline_exceeded", "deadline exceeded",
                     "timeout", "timed out")):

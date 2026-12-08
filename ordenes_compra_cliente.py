@@ -150,13 +150,26 @@ def parsear_numero_seguro(valor_str):
         return 0.0
     if isinstance(valor_str, (int, float)):
         return float(valor_str)
-    limpio = str(valor_str).replace('S/.', '').replace('$', '').replace(' ', '').strip()
+    limpio = (str(valor_str).replace('S/.', '').replace('S/', '')
+              .replace('$', '').replace(' ', '').strip())
     if not limpio:
         return 0.0
     if ',' in limpio and '.' in limpio:
-        limpio = limpio.replace(',', '')
+        # Formato europeo 1.234,56 o peruano 1,234.56: manda el último separador.
+        if limpio.rfind(',') > limpio.rfind('.'):
+            limpio = limpio.replace('.', '').replace(',', '.')
+        else:
+            limpio = limpio.replace(',', '')
     elif ',' in limpio and '.' not in limpio:
-        limpio = limpio.replace(',', '.')
+        # 3,966 = miles (no 3.966); 3,96 = decimal.
+        if re.fullmatch(r"\d{1,3}(,\d{3})+", limpio):
+            limpio = limpio.replace(',', '')
+        else:
+            limpio = limpio.replace(',', '.')
+    else:
+        # 1.234 sin decimales = miles; un punto con 1-2 decimales es decimal.
+        if re.fullmatch(r"\d{1,3}(\.\d{3})+", limpio):
+            limpio = limpio.replace('.', '')
     try:
         return float(limpio)
     except Exception:
@@ -189,6 +202,53 @@ def obtener_porcentaje_igv():
         return 18.0
     except Exception:
         return 18.0
+
+
+def normalizar_totales_oc(subtotal, igv, total, igv_pct=None):
+    """Conserva el redondeo impreso de la OC y corrige solo incoherencias del OCR.
+
+    - Si subtotal + IGV ≈ total, se respetan los importes impresos (aunque el
+      IGV difiera 1 céntimo del 18% exacto).
+    - Si el total quedó dividido entre 1000/100 por los separadores de miles,
+      se reescala con el subtotal como ancla.
+    - Si falta un dato, se completa con el 18%.
+    """
+    try:
+        sub = float(subtotal or 0.0)
+        ig = float(igv or 0.0)
+        tot = float(total or 0.0)
+    except (TypeError, ValueError):
+        sub = ig = tot = 0.0
+    tasa = float(igv_pct if igv_pct is not None else obtener_porcentaje_igv())
+
+    # 1) Total menor que el subtotal: separadores de miles mal leídos.
+    if sub > 0 and tot > 0 and tot < sub:
+        for factor in (1000.0, 100.0, 10.0):
+            t2, i2 = tot * factor, ig * factor
+            if t2 >= sub and abs((sub + i2) - t2) <= 0.10:
+                tot, ig = t2, i2
+                break
+        else:
+            ig = round(sub * tasa / 100.0, 2)
+            tot = round(sub + ig, 2)
+
+    # 2) Importes coherentes: manda el redondeo impreso.
+    if sub > 0 and ig > 0 and tot > 0 and abs((sub + ig) - tot) <= 0.10:
+        # Si el subtotal OCR está a centavos del total-IGV, se toma el impreso.
+        if abs(sub - (tot - ig)) <= 0.05:
+            sub = round(tot - ig, 2)
+        return round(sub, 2), round(ig, 2), round(tot, 2)
+
+    # 3) Solo subtotal (o falta IGV/total): completar con el 18%.
+    if sub > 0:
+        ig = round(sub * tasa / 100.0, 2)
+        return round(sub, 2), ig, round(sub + ig, 2)
+
+    # 4) Solo total/IGV: deducir el subtotal impreso.
+    if sub <= 0 and tot > 0 and ig > 0 and tot > ig:
+        return round(tot - ig, 2), round(ig, 2), round(tot, 2)
+
+    return round(sub, 2), round(ig, 2), round(tot, 2)
 
 
 def calcular_totales_cotizacion(venta, sin_fee=False, fin_pct=0.0, igv_pct=None):
@@ -241,6 +301,8 @@ class OrdenesCompraClienteApp:
         self._busqueda_job = None
         self._esta_destruido = False
         self._escaneando = False
+        # Si la OC fue leída de un PDF/escaneo, sus datos mandan sobre la cotización.
+        self._oc_escaneada = False
 
         # Estado del escaneo con la multifuncional (páginas y PDF temporal)
         self._escaneo_paginas = []
@@ -438,8 +500,20 @@ class OrdenesCompraClienteApp:
         self.ent_igv.pack(fill="x", padx=15, pady=(0, 10))
         
         ctk.CTkLabel(f_form, text="8. Monto Total OC:", font=ctk.CTkFont(family=familia_fuente, size=12, weight="bold"), text_color="#c0392b").pack(anchor="w", padx=15)
-        self.ent_monto_cli = ctk.CTkEntry(f_form)
-        self.ent_monto_cli.pack(fill="x", padx=15, pady=(0, 10))
+        f_monto_oc = ctk.CTkFrame(f_form, fg_color="transparent")
+        f_monto_oc.pack(fill="x", padx=15, pady=(0, 10))
+        self.ent_monto_cli = ctk.CTkEntry(f_monto_oc)
+        self.ent_monto_cli.pack(side="left", fill="x", expand=True)
+        self.var_redondeo_oc = tk.BooleanVar(value=False)
+        self.chk_redondeo_oc = ctk.CTkCheckBox(
+            f_monto_oc,
+            text="Redondear decimales",
+            variable=self.var_redondeo_oc,
+            command=self.aplicar_redondeo_oc,
+            font=ctk.CTkFont(family=familia_fuente, size=10),
+            width=140,
+        )
+        self.chk_redondeo_oc.pack(side="right", padx=(8, 0))
 
         self.lbl_desglose = ctk.CTkLabel(
             f_form,
@@ -485,6 +559,35 @@ class OrdenesCompraClienteApp:
         self.ent_busc_cli.bind("<Return>", lambda e: self.cargar_tabla(reset_pagina=True))
         self.ent_busc_cli.bind("<KP_Enter>", lambda e: self.cargar_tabla(reset_pagina=True))
 
+        # ✏️ Acciones visibles arriba: la barra inferior puede quedar fuera de
+        #    la pantalla en ventanas pequeñas y el usuario no encontraba Editar.
+        f_acciones_sup = ctk.CTkFrame(f_derecha, fg_color="transparent")
+        f_acciones_sup.pack(fill="x", pady=(0, 5))
+        ctk.CTkLabel(
+            f_acciones_sup,
+            text="Seleccione una fila y pulse Editar (o doble clic en la fila).",
+            font=ctk.CTkFont(family=familia_fuente, size=10),
+            text_color="#7f8c8d",
+        ).pack(side="left")
+        ctk.CTkButton(
+            f_acciones_sup,
+            text="✏️ Editar Orden",
+            command=self.cargar_oc_para_editar,
+            font=ctk.CTkFont(family=familia_fuente, size=11, weight="bold"),
+            fg_color="#d35400",
+            hover_color="#a04000",
+            width=120,
+        ).pack(side="right", padx=3)
+        ctk.CTkButton(
+            f_acciones_sup,
+            text="📄 Ver PDF",
+            command=self.abrir_pdf_oc,
+            font=ctk.CTkFont(family=familia_fuente, size=11, weight="bold"),
+            fg_color="#1f538d",
+            hover_color="#163b65",
+            width=95,
+        ).pack(side="right", padx=3)
+
         style = ttk.Style()
         if sys.platform == "darwin":
             style.theme_use("clam")
@@ -508,18 +611,20 @@ class OrdenesCompraClienteApp:
         self.tbl_cli.column("oc", width=100, anchor="center")
         self.tbl_cli.column("fecha", width=80, anchor="center")
         self.tbl_cli.column("cotizacion", width=100, anchor="center")
-        self.tbl_cli.column("cliente", width=180, anchor="w")
-        self.tbl_cli.column("desc", width=180, anchor="w")
-        self.tbl_cli.column("subtotal", width=85, anchor="e")
-        self.tbl_cli.column("igv", width=70, anchor="e")
-        self.tbl_cli.column("monto", width=90, anchor="e")
+        self.tbl_cli.column("cliente", width=150, anchor="w")
+        self.tbl_cli.column("desc", width=140, anchor="w")
+        self.tbl_cli.column("subtotal", width=100, anchor="e")
+        self.tbl_cli.column("igv", width=95, anchor="e")
+        self.tbl_cli.column("monto", width=110, anchor="e")
         self.tbl_cli.column("arch", width=65, anchor="center")
         self.tbl_cli.column("ruta_real", width=0, stretch=tk.NO)
         
         self.tbl_cli["displaycolumns"] = ("oc", "fecha", "cotizacion", "cliente", "desc", "subtotal", "igv", "monto", "arch")
         
-        self.tbl_cli.bind("<Double-Button-1>", self.abrir_pdf_oc)
-        self.tbl_cli.bind("<Double-1>", self.abrir_pdf_oc)
+        # ✏️ Doble clic = editar la orden. El PDF se abre con el botón «Ver PDF»
+        #    o desde el menú contextual, para no abrir otra ventana al editar.
+        self.tbl_cli.bind("<Double-Button-1>", self.cargar_oc_para_editar)
+        self.tbl_cli.bind("<Double-1>", self.cargar_oc_para_editar)
         
         self.menu_contextual = tk.Menu(self.parent_frame, tearoff=0)
         self.menu_contextual.add_command(label="📄 Abrir Documento PDF", command=self.abrir_pdf_oc)
@@ -590,6 +695,13 @@ class OrdenesCompraClienteApp:
             command=self.eliminar_oc
         )
         self.btn_eliminar.pack(side="left", padx=3)
+
+    def _parent_msg(self):
+        """Ventana dueña de los avisos: evita que el módulo se minimice."""
+        try:
+            return self.parent_frame.winfo_toplevel()
+        except Exception:
+            return None
 
     def _mostrar_menu_contextual(self, event):
         item = self.tbl_cli.identify_row(event.y)
@@ -1331,6 +1443,7 @@ class OrdenesCompraClienteApp:
     def _aplicar_lectura_oc(self, datos):
         """Pasa los datos leídos al formulario (la OC manda sobre la cotización)."""
         datos = datos or {}
+        self._oc_escaneada = True
 
         # Primero se intenta vincular la cotización con el total/evento leídos;
         # después se escriben los valores de la OC para que el documento manda.
@@ -1368,6 +1481,29 @@ class OrdenesCompraClienteApp:
         if datos.get("total", 0) > 0:
             poner(self.ent_monto_cli, formatear_numero(datos['total']))
         self._pintar_desglose_cotizacion(None)
+
+        # 🧮 Se conserva el redondeo IMPRESO del PDF (por ejemplo 3,966.06 y
+        #    25,999.66). Solo se corrige si el OCR confundió los separadores.
+        try:
+            sub = parsear_numero_seguro(self.ent_subtotal.get())
+            ig = parsear_numero_seguro(self.ent_igv.get())
+            tot = parsear_numero_seguro(self.ent_monto_cli.get())
+            sub, ig, tot = normalizar_totales_oc(sub, ig, tot)
+            if sub > 0:
+                self.ent_subtotal.delete(0, tk.END)
+                self.ent_subtotal.insert(0, formatear_numero(sub))
+            if ig > 0:
+                self.ent_igv.delete(0, tk.END)
+                self.ent_igv.insert(0, formatear_numero(ig))
+            if tot > 0:
+                self.ent_monto_cli.delete(0, tk.END)
+                self.ent_monto_cli.insert(0, formatear_numero(tot))
+            try:
+                self.var_redondeo_oc.set(False)
+            except Exception:
+                pass
+        except Exception as e_recalc:
+            print("Aviso - normalización de IGV al cargar OC:", e_recalc)
 
     def _centrar_ventana(self, ventana, ancho=None, alto=None):
         """Centra la ventana y la achica si no cabe en la pantalla."""
@@ -1471,6 +1607,12 @@ class OrdenesCompraClienteApp:
             igv_pct = obtener_porcentaje_igv()
             igv = sub * igv_pct / 100.0
             tot = sub + igv
+            # 🔢 Opcional: redondear solo los decimales a 2 posiciones.
+            try:
+                if self.var_redondeo_oc.get():
+                    tot = round(tot, 2)
+            except Exception:
+                pass
             self.ent_igv.delete(0, tk.END)
             self.ent_igv.insert(0, formatear_numero(igv))
             self.ent_monto_cli.delete(0, tk.END)
@@ -1480,8 +1622,22 @@ class OrdenesCompraClienteApp:
         except Exception:
             pass
 
+    def aplicar_redondeo_oc(self, event=None):
+        """El check solo ajusta los decimales del total; NO recalcula el IGV.
+
+        El PDF manda: si dice IGV 3.966,06 y total 25.999,66, el check no debe
+        cambiarlos a 3.966,05 / 25.999,65.
+        """
+        try:
+            total = parsear_numero_seguro(self.ent_monto_cli.get())
+            if total > 0:
+                self.ent_monto_cli.delete(0, tk.END)
+                self.ent_monto_cli.insert(0, formatear_numero(round(total, 2)))
+        except Exception:
+            pass
+
     def cargar_cotizaciones_aprobadas(self, cotizacion_a_incluir=None):
-        clave_cache = "lista_cotizaciones_aprobadas_combo_v2"
+        clave_cache = "lista_cotizaciones_aprobadas_combo_v3"
         datos_cot = cache_sistema.obtener(clave_cache)
         
         if datos_cot is not None and not cotizacion_a_incluir:
@@ -1506,8 +1662,12 @@ class OrdenesCompraClienteApp:
 
                     # 🚀 Se muestran TODAS las aprobadas; si alguna ya tiene orden de
                     #    compra, se indica en la lista (antes esas se ocultaban).
+                    # Una cotización aprobada puede tener VARIAS OC (pagos parciales):
+                    # se listan todas, se suman sus importes y se calcula el saldo.
                     ocs_sql = ("LEFT JOIN (SELECT TRIM(cotizacion_asociada) AS cod, "
-                               "STRING_AGG(numero_oc, ', ') AS ocs "
+                               "STRING_AGG(numero_oc, ', ') AS ocs, "
+                               "COUNT(*) AS num_ocs, "
+                               "COALESCE(SUM(monto_total), 0) AS total_ocs "
                                "FROM ordenes_compra_clientes "
                                "WHERE cotizacion_asociada IS NOT NULL "
                                "GROUP BY TRIM(cotizacion_asociada)) oc "
@@ -1523,7 +1683,9 @@ class OrdenesCompraClienteApp:
                                    COALESCE(cot.nombre_empresa, 'Cliente'),
                                    {total_sql},
                                    COALESCE(cot.nombre_evento, ''){cols_extra},
-                                   COALESCE(oc.ocs, '')
+                                   COALESCE(oc.ocs, ''),
+                                   COALESCE(oc.total_ocs, 0),
+                                   COALESCE(oc.num_ocs, 0)
                             FROM cotizaciones cot
                             {ocs_sql}
                             WHERE cot.status = 'Aprobada'
@@ -1571,10 +1733,21 @@ class OrdenesCompraClienteApp:
                                 oc_val = str(r[6]).strip()
                         except Exception:
                             oc_val = ""
+                        oc_total_val = 0.0
+                        oc_count_val = 0
+                        try:
+                            if len(r) > 7 and r[7] is not None:
+                                oc_total_val = parsear_numero_seguro(r[7])
+                            if len(r) > 8 and r[8] is not None:
+                                oc_count_val = int(r[8])
+                        except Exception:
+                            oc_total_val, oc_count_val = 0.0, 0
                         lista.append({
                             "codigo": cod_val,
                             "cliente": cli_val,
                             "oc": oc_val,
+                            "oc_total": oc_total_val,
+                            "oc_count": oc_count_val,
                             "evento": str(r[3]).strip() if len(r) > 3 and r[3] is not None else "",
                             "venta": parsear_numero_seguro(r[2]),
                             "sin_fee": sin_fee_val,
@@ -1593,11 +1766,13 @@ class OrdenesCompraClienteApp:
             self.ejecutar_en_ui(self._aplicar_combo_cotizaciones, lista)
             if aviso_error:
                 self.ejecutar_en_ui(
-                    messagebox.showwarning,
-                    "Cotizaciones Aprobadas",
-                    "No se pudo cargar la lista completa de cotizaciones aprobadas.\n\n"
-                    f"Detalle técnico: {aviso_error}\n\n"
-                    "Se muestran todas las cotizaciones aprobadas sin filtro de órdenes de compra."
+                    lambda: messagebox.showwarning(
+                        "Cotizaciones Aprobadas",
+                        "No se pudo cargar la lista completa de cotizaciones aprobadas.\n\n"
+                        f"Detalle técnico: {aviso_error}\n\n"
+                        "Se muestran todas las cotizaciones aprobadas sin filtro de órdenes de compra.",
+                        parent=self._parent_msg(),
+                    )
                 )
 
         threading.Thread(target=tarea, daemon=True).start()
@@ -1625,11 +1800,20 @@ class OrdenesCompraClienteApp:
                 totales = calcular_totales_cotizacion(d.get("venta"), d.get("sin_fee"), d.get("fin_pct"))
                 registro = dict(d)
                 registro.update(totales)
+                try:
+                    oc_total_val = float(registro.get("oc_total") or 0)
+                    oc_count_val = int(registro.get("oc_count") or 0)
+                except Exception:
+                    oc_total_val, oc_count_val = 0.0, 0
+                registro["oc_total"] = oc_total_val
+                registro["oc_count"] = oc_count_val
+                registro["pendiente"] = max(0.0, float(totales["total"]) - oc_total_val)
                 mapa[cod_val] = registro
                 etiqueta = (f"{cod_val} | {registro.get('cliente') or 'Cliente'} | "
                             f"{formatear_numero(totales['total'])}")
-                if str(registro.get("oc") or "").strip():
-                    etiqueta += f" | ⚠️ ya tiene OC: {registro['oc']}"
+                if oc_count_val > 0:
+                    etiqueta += (f" | {oc_count_val} OC: {registro.get('oc')} | "
+                                 f"Pendiente: {formatear_numero(registro['pendiente'])}")
                 etiquetas.append(etiqueta)
 
             self._datos_cotizaciones = mapa
@@ -1659,9 +1843,17 @@ class OrdenesCompraClienteApp:
             partes.append(f"+ IGV ({registro.get('igv_pct', 18):g}%): {moneda} {formatear_numero(registro.get('igv', 0.0))}")
             if registro.get("financiamiento", 0.0):
                 partes.append(f"+ Financ. ({registro.get('fin_pct', 0):g}%): {moneda} {formatear_numero(registro['financiamiento'])}")
-            partes.append(f"= Total OC: {moneda} {formatear_numero(registro.get('total', 0.0))}")
-            if str(registro.get("oc") or "").strip():
-                partes.append(f"⚠️ Esta cotización YA tiene OC: {registro['oc']}")
+            partes.append(f"= Total cotización: {moneda} {formatear_numero(registro.get('total', 0.0))}")
+            oc_count = int(registro.get("oc_count") or 0)
+            if oc_count > 0:
+                partes.append(
+                    f"{oc_count} OC registradas: {registro.get('oc')} "
+                    f"(Total: {moneda} {formatear_numero(registro.get('oc_total', 0.0))})")
+                pendiente = registro.get("pendiente")
+                if pendiente is None:
+                    pendiente = max(0.0, float(registro.get("total", 0.0))
+                                    - float(registro.get("oc_total", 0.0)))
+                partes.append(f"Saldo pendiente: {moneda} {formatear_numero(pendiente)}")
             self.lbl_desglose.configure(text="  ".join(partes))
         except Exception:
             pass
@@ -1699,29 +1891,46 @@ class OrdenesCompraClienteApp:
                     "total": total_visible,
                 }
 
-            self.ent_cliente_cli.configure(state="normal")
-            self.ent_cliente_cli.delete(0, tk.END)
-            self.ent_cliente_cli.insert(0, cli_val)
-            self.ent_cliente_cli.configure(state="disabled")
+            # 🧾 Si la OC ya fue escaneada (o se está editando), sus datos
+            #    mandan: al elegir la cotización NO se deben borrar el cliente,
+            #    la descripción ni los montos leídos del documento.
+            preservar_datos = (bool(getattr(self, "_oc_escaneada", False))
+                               or self.id_oc_en_edicion is not None)
 
-            self.ent_desc.delete(0, tk.END)
-            self.ent_desc.insert(0, ev_val)
+            if not preservar_datos:
+                self.ent_cliente_cli.configure(state="normal")
+                self.ent_cliente_cli.delete(0, tk.END)
+                self.ent_cliente_cli.insert(0, cli_val)
+                self.ent_cliente_cli.configure(state="disabled")
+
+                self.ent_desc.delete(0, tk.END)
+                self.ent_desc.insert(0, ev_val)
 
             try:
-                if not self.ent_monto_cli.get().strip() or self.id_oc_en_edicion is None:
+                if not preservar_datos:
+                    # 🧾 Nueva OC sin montos escaneados: si la cotización ya
+                    #    tiene OC, se propone el SALDO PENDIENTE (pago parcial).
+                    total_cot = float(registro.get("total", 0.0) or 0.0)
+                    oc_count = int(registro.get("oc_count") or 0)
+                    oc_total = float(registro.get("oc_total", 0.0) or 0.0)
+                    pendiente = (max(0.0, total_cot - oc_total) if oc_count > 0
+                                 else total_cot)
+                    if pendiente > 0.01:
+                        sin_igv_cot = float(registro.get("sin_igv", 0.0) or 0.0)
+                        factor = (pendiente / total_cot) if total_cot > 0 else 1.0
+                        sub_nuevo = round(sin_igv_cot * factor, 2)
+                        igv_nuevo = round(pendiente - sub_nuevo, 2)
+                    else:
+                        sub_nuevo, igv_nuevo, pendiente = 0.0, 0.0, 0.0
                     self.ent_monto_cli.delete(0, tk.END)
-                    self.ent_monto_cli.insert(0, formatear_numero(registro.get('total', 0.0)))
+                    self.ent_monto_cli.insert(0, formatear_numero(pendiente))
                     self.ent_subtotal.delete(0, tk.END)
-                    self.ent_subtotal.insert(0, formatear_numero(registro.get('sin_igv', 0.0)))
+                    self.ent_subtotal.insert(0, formatear_numero(sub_nuevo))
                     self.ent_igv.delete(0, tk.END)
-                    self.ent_igv.insert(0, formatear_numero(registro.get('igv', 0.0)))
-                    self._pintar_desglose_cotizacion(registro)
-                elif abs(parsear_numero_seguro(self.ent_monto_cli.get()) - registro.get("total", 0.0)) <= 0.01:
-                    # Registro en edición cuyo importe sí proviene de la cotización elegida.
-                    self._pintar_desglose_cotizacion(registro)
-                else:
-                    # El importe guardado no corresponde a esta cotización: no se muestra desglose.
-                    self._pintar_desglose_cotizacion(None)
+                    self.ent_igv.insert(0, formatear_numero(igv_nuevo))
+                # En edición se conserva el importe guardado; igual se muestra
+                # el desglose de la cotización y las OC que ya tiene.
+                self._pintar_desglose_cotizacion(registro)
             except Exception:
                 pass
 
@@ -1739,14 +1948,17 @@ class OrdenesCompraClienteApp:
         desc = self.ent_desc.get().strip()
         
         if not oc:
-            return messagebox.showwarning("Atención", "Debe ingresar el No de Orden de Compra.")
+            return messagebox.showwarning("Atención", "Debe ingresar el No de Orden de Compra.",
+                                          parent=self._parent_msg())
         if cot_str in ("--- Seleccione ---", "Cargando cotizaciones..."):
-            return messagebox.showwarning("Atención", "Debe seleccionar una cotización de la lista.")
+            return messagebox.showwarning("Atención", "Debe seleccionar una cotización de la lista.",
+                                          parent=self._parent_msg())
             
         if not self.ruta_archivo_temp:
             if not messagebox.askyesno(
                 "PDF Faltante", 
-                "⚠️ No has cargado el PDF de la Orden de Compra.\n\n¿Deseas registrarla en el sistema sin el documento digital?"
+                "⚠️ No has cargado el PDF de la Orden de Compra.\n\n¿Deseas registrarla en el sistema sin el documento digital?",
+                parent=self._parent_msg()
             ):
                 return
                 
@@ -1761,14 +1973,16 @@ class OrdenesCompraClienteApp:
             if not ruta_base:
                 return messagebox.showwarning(
                     "Configuración Requerida", 
-                    "Debe configurar la ruta de Google Drive en los ajustes del sistema para archivar PDFs."
+                    "Debe configurar la ruta de Google Drive en los ajustes del sistema para archivar PDFs.",
+                    parent=self._parent_msg()
                 )
                 
             carpeta_dest = os.path.join(ruta_base, "ordenes_compra_recibidas")
             try:
                 os.makedirs(carpeta_dest, exist_ok=True)
             except Exception as e:
-                return messagebox.showerror("Error de Carpeta", f"No se pudo crear el directorio de destino:\n{e}")
+                return messagebox.showerror("Error de Carpeta", f"No se pudo crear el directorio de destino:\n{e}",
+                                            parent=self._parent_msg())
                 
             ext = os.path.splitext(self.ruta_archivo_temp)[1]
             oc_limpio = re.sub(r'[\/*?:"<>|]', '_', oc)
@@ -1779,7 +1993,8 @@ class OrdenesCompraClienteApp:
             try:
                 shutil.copy2(self.ruta_archivo_temp, ruta_final)
             except Exception as e:
-                return messagebox.showerror("Error de Copia", f"No se pudo guardar el archivo en la unidad:\n{e}")
+                return messagebox.showerror("Error de Copia", f"No se pudo guardar el archivo en la unidad:\n{e}",
+                                            parent=self._parent_msg())
                 
         conn = conectar_db()
         if not conn:
@@ -1795,20 +2010,24 @@ class OrdenesCompraClienteApp:
             
             cache_sistema.invalidar()
             registrar_auditoria(self.usuario_activo, "Ordenes de Compra Clientes", f"Recibió y archivó OC {oc} vinculada a {cot_codigo}")
-            messagebox.showinfo("Éxito", "Orden de Compra archivada y lista para facturación.")
+            messagebox.showinfo("Éxito", "Orden de Compra archivada y lista para facturación.",
+                                parent=self._parent_msg())
             
             self.limpiar_formulario()
             self.cargar_cotizaciones_aprobadas()
             self.cargar_tabla(reset_pagina=True)
         except Exception as e:
-            messagebox.showerror("Error BD", str(e))
+            messagebox.showerror("Error BD", str(e), parent=self._parent_msg())
         finally:
             liberar_conexion(conn)
 
-    def cargar_oc_para_editar(self):
+    def cargar_oc_para_editar(self, event=None):
         sel = self.tbl_cli.selection()
         if not sel:
-            return messagebox.showwarning("Atención", "Por favor, seleccione una orden de la lista para editar.")
+            return messagebox.showwarning(
+                "Atención",
+                "Por favor, seleccione una orden de la lista para editar.",
+                parent=self.parent_frame.winfo_toplevel())
             
         valores = self.tbl_cli.item(sel[0], "values")
         id_reg = valores[0]
@@ -1821,10 +2040,30 @@ class OrdenesCompraClienteApp:
         igv_str = valores[7]
         monto_str = valores[8]
         ruta_real = valores[10] if len(valores) > 10 else ""
+
+        # 📄 Si existe el PDF de la OC, se leen sus importes impresos (sin OCR).
+        #    Así la edición muestra exactamente el redondeo del documento, aunque
+        #    el registro anterior tenga centavos distintos por un OCR viejo.
+        if ruta_real and os.path.exists(ruta_real):
+            try:
+                from lector_orden_compra import leer_orden_compra
+                leido = leer_orden_compra(
+                    ruta_real,
+                    igv_pct=obtener_porcentaje_igv(),
+                    usar_ocr=False,
+                )
+                datos_pdf = (leido or {}).get("datos") or {}
+                if datos_pdf.get("subtotal", 0) > 0 and datos_pdf.get("total", 0) > 0:
+                    subtotal_str = formatear_numero(datos_pdf["subtotal"])
+                    igv_str = formatear_numero(datos_pdf["igv"])
+                    monto_str = formatear_numero(datos_pdf["total"])
+            except Exception as e_lectura:
+                print("Aviso - leer PDF al editar OC:", e_lectura)
         
         self.id_oc_en_edicion = id_reg
         self.ruta_archivo_actual_en_edicion = ruta_real
         self.ruta_archivo_temp = ""
+        self._oc_escaneada = True
         
         self.lbl_modo.configure(
             text=f"✏️ EDITANDO ORDEN: {num_oc}",
@@ -1865,6 +2104,27 @@ class OrdenesCompraClienteApp:
             self.btn_arch_cli.configure(text="📄 Reemplazar PDF (Opcional)", fg_color="#7f8c8d")
         else:
             self.btn_arch_cli.configure(text="📄 Adjuntar PDF", fg_color="#1f538d")
+
+        # 🧮 Conservar el redondeo guardado/impreso. Algunos registros antiguos
+        #    quedaron con IGV 3.96606 y total 25.99966 (factor 1000); el
+        #    normalizador los reescala y deja 3.966,06 / 25.999,66.
+        try:
+            sub = parsear_numero_seguro(self.ent_subtotal.get())
+            ig = parsear_numero_seguro(self.ent_igv.get())
+            tot = parsear_numero_seguro(self.ent_monto_cli.get())
+            sub, ig, tot = normalizar_totales_oc(sub, ig, tot)
+            if sub > 0:
+                self.ent_subtotal.delete(0, tk.END)
+                self.ent_subtotal.insert(0, formatear_numero(sub))
+            if ig > 0:
+                self.ent_igv.delete(0, tk.END)
+                self.ent_igv.insert(0, formatear_numero(ig))
+            if tot > 0:
+                self.ent_monto_cli.delete(0, tk.END)
+                self.ent_monto_cli.insert(0, formatear_numero(tot))
+            self.var_redondeo_oc.set(False)
+        except Exception:
+            pass
             
         self.cargar_cotizaciones_aprobadas(cotizacion_a_incluir=cot_cod)
         
@@ -1890,9 +2150,11 @@ class OrdenesCompraClienteApp:
         desc = self.ent_desc.get().strip()
         
         if not oc:
-            return messagebox.showwarning("Atención", "Debe ingresar el No de Orden de Compra.")
+            return messagebox.showwarning("Atención", "Debe ingresar el No de Orden de Compra.",
+                                          parent=self._parent_msg())
         if cot_str in ("--- Seleccione ---", "Cargando cotizaciones..."):
-            return messagebox.showwarning("Atención", "Debe seleccionar una cotización de la lista.")
+            return messagebox.showwarning("Atención", "Debe seleccionar una cotización de la lista.",
+                                          parent=self._parent_msg())
             
         cot_codigo = cot_str.split(" | ")[0].strip()
         subtotal = parsear_numero_seguro(self.ent_subtotal.get())
@@ -1938,13 +2200,15 @@ class OrdenesCompraClienteApp:
             
             cache_sistema.invalidar()
             registrar_auditoria(self.usuario_activo, "Ordenes de Compra Clientes", f"Actualizó y modificó OC {oc} (ID #{self.id_oc_en_edicion})")
-            messagebox.showinfo("Actualización Exitosa", f"La Orden de Compra {oc} fue actualizada correctamente.")
+            messagebox.showinfo("Actualización Exitosa",
+                                f"La Orden de Compra {oc} fue actualizada correctamente.",
+                                parent=self._parent_msg())
             
             self.cancelar_edicion()
             self.cargar_tabla(reset_pagina=False)
             self.cargar_cotizaciones_aprobadas()
         except Exception as e:
-            messagebox.showerror("Error de Actualización", str(e))
+            messagebox.showerror("Error de Actualización", str(e), parent=self._parent_msg())
         finally:
             liberar_conexion(conn)
 
@@ -1970,6 +2234,7 @@ class OrdenesCompraClienteApp:
         self.cargar_cotizaciones_aprobadas()
 
     def limpiar_formulario(self):
+        self._oc_escaneada = False
         self.ent_oc_cli.delete(0, tk.END)
         self.ent_desc.delete(0, tk.END)
         self.ent_subtotal.delete(0, tk.END)
@@ -1982,6 +2247,10 @@ class OrdenesCompraClienteApp:
         self.ent_fec_cli.insert(0, datetime.now().strftime("%d/%m/%Y"))
         self.cmb_cot_cli.set("--- Seleccione ---")
         self._pintar_desglose_cotizacion(None)
+        try:
+            self.var_redondeo_oc.set(False)
+        except Exception:
+            pass
 
         # Al terminar una OC, el siguiente registro empieza sin PDF adjunto.
         self.ruta_archivo_temp = ""
@@ -2083,7 +2352,10 @@ class OrdenesCompraClienteApp:
     def abrir_pdf_oc(self, event=None):
         sel = self.tbl_cli.selection()
         if not sel:
-            return messagebox.showwarning("Atención", "Seleccione un registro de la tabla para visualizar su PDF.")
+            return messagebox.showwarning(
+                "Atención",
+                "Seleccione un registro de la tabla para visualizar su PDF.",
+                parent=self.parent_frame.winfo_toplevel())
             
         ruta = self.tbl_cli.item(sel[0], "values")[10]
         if ruta:
@@ -2094,7 +2366,10 @@ class OrdenesCompraClienteApp:
     def eliminar_oc(self):
         sel = self.tbl_cli.selection()
         if not sel:
-            return messagebox.showwarning("Atención", "Por favor, seleccione una orden de la lista para eliminar.")
+            return messagebox.showwarning(
+                "Atención",
+                "Por favor, seleccione una orden de la lista para eliminar.",
+                parent=self.parent_frame.winfo_toplevel())
             
         id_reg = self.tbl_cli.item(sel[0], "values")[0]
         num_oc = self.tbl_cli.item(sel[0], "values")[1]

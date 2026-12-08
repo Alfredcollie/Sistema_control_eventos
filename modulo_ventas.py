@@ -2039,6 +2039,12 @@ class FacturasEmitidasTab:
         self.f_form = ctk.CTkScrollableFrame(frame_split, corner_radius=10, width=330, fg_color="#f8f9fa", border_width=1, border_color="#e0e0e0")
         self.f_form.pack(side="left", fill="y", padx=(0, 15))
 
+        # ✅ Aviso de registrado (letras verdes arriba, 1.5 s)
+        self.lbl_registrado_ventas = ctk.CTkLabel(
+            self.f_form, text="", font=("Arial", 14, "bold"),
+            text_color="#16a34a", height=26, anchor="center")
+        self.lbl_registrado_ventas.pack(fill="x", padx=10, pady=(4, 0))
+
         ctk.CTkButton(self.f_form, text="📂 Cargar PDF y Autocompletar (OCR)",
                       fg_color="#16a085", hover_color="#117a65", font=("Arial", 12, "bold"),
                       command=self.cargar_pdf_venta).pack(fill="x", padx=10, pady=(0, 5))
@@ -2729,9 +2735,15 @@ class FacturasEmitidasTab:
                 id_factura_nueva = 0
             conn.commit()
             cache_sistema.invalidar(); registrar_auditoria(self.app_padre.usuario_activo, "Facturas Emitidas", f"Registró factura {nro_doc} del cliente '{cliente}'")
-            messagebox.showinfo("Éxito", "Documento emitido registrado.")
-            # 💰 ¿Ya fue pagada? (método de ESTA clase, sin depender de otra pestaña)
-            self._ofrecer_cobro(id_factura_nueva, nro_doc)
+            self._mostrar_registrado()
+            # 💰 La pregunta de cobro se abre cuando termina el letrero (1.5 s)
+            try:
+                self.main_root.after(
+                    1600,
+                    lambda: self._ofrecer_cobro(id_factura_nueva, nro_doc),
+                )
+            except Exception:
+                self._ofrecer_cobro(id_factura_nueva, nro_doc)
             self.nro_desde_archivo = False
             self.ent_desc.delete(0, tk.END); self.ent_subtotal.delete(0, tk.END); self.ruta_archivo_temp = ""; self.combo_oc.set("--- Sin Orden de Compra ---")
             try: self.ent_total_factura.delete(0, tk.END)
@@ -2753,6 +2765,70 @@ class FacturasEmitidasTab:
         self._id_debounce_busqueda = self.main_root.after(
             250, lambda: _tabla_universal.filtrar(
                 self.tabla, texto=self.ent_buscar_facturas.get()))
+
+    def _aviso_exito_temporal(self, mensaje, titulo="Éxito", ms=1500):
+        """Letrero de éxito que se cierra solo; no bloquea ni pide Enter."""
+        try:
+            padre = getattr(self, "main_root", None)
+            v = tk.Toplevel(padre) if padre is not None else tk.Toplevel()
+            v.title(titulo)
+            v.resizable(False, False)
+            try:
+                if padre is not None:
+                    v.transient(padre)
+                v.attributes("-topmost", True)
+            except Exception:
+                pass
+            ancho, alto = 430, 120
+            try:
+                x = padre.winfo_rootx() + max(0, (padre.winfo_width() - ancho) // 2)
+                y = padre.winfo_rooty() + max(0, (padre.winfo_height() - alto) // 2)
+            except Exception:
+                x, y = 260, 220
+            v.geometry("%dx%d+%d+%d" % (ancho, alto, x, y))
+            marco = tk.Frame(v, bg="white", highlightbackground="#b8c7d9", highlightthickness=1)
+            marco.pack(fill="both", expand=True)
+            tk.Label(marco, text="ℹ️", font=("Arial", 21, "bold"),
+                     fg="#1f538d", bg="white").pack(pady=(12, 0))
+            tk.Label(marco, text=mensaje, font=("Arial", 11), bg="white",
+                     fg="#2c3e50", wraplength=390, justify="center").pack(padx=14, pady=(2, 10))
+            v.after(int(ms), v.destroy)
+            try:
+                v.lift()
+            except Exception:
+                pass
+            return v
+        except Exception as e:
+            print("Aviso - letrero temporal:", e)
+            return None
+
+    def _mostrar_registrado(self):
+        """Muestra REGISTRADO en verde arriba por 1.5 s y lo oculta."""
+        try:
+            lbl = getattr(self, "lbl_registrado_ventas", None)
+            if lbl is None:
+                return
+            job = getattr(self, "_job_registrado", None)
+            if job:
+                try:
+                    self.main_root.after_cancel(job)
+                except Exception:
+                    pass
+            try:
+                self.f_form._parent_canvas.yview_moveto(0.0)
+            except Exception:
+                pass
+            lbl.configure(text="REGISTRADO", text_color="#16a34a")
+            self._job_registrado = self.main_root.after(1500, self._ocultar_registrado)
+        except Exception as e:
+            print("Aviso - registrado:", e)
+
+    def _ocultar_registrado(self):
+        try:
+            self.lbl_registrado_ventas.configure(text="")
+        except Exception:
+            pass
+        self._job_registrado = None
 
     def _ofrecer_cobro(self, id_factura=0, nro_doc=""):
         """Pregunta si la factura ya fue pagada y abre el cobro en la pestaña de Cobros."""
@@ -4982,6 +5058,42 @@ class CuentasPorCobrarTab:
             self.app_padre.app_facturas.cargar_datos_tabla(reset_pagina=True)
         except Exception:
             pass
+
+    def _aviso_exito_temporal(self, mensaje, titulo="Éxito", ms=1500):
+        """Letrero de éxito que se cierra solo; no bloquea ni pide Enter."""
+        try:
+            padre = getattr(self, "main_root", None)
+            v = tk.Toplevel(padre) if padre is not None else tk.Toplevel()
+            v.title(titulo)
+            v.resizable(False, False)
+            try:
+                if padre is not None:
+                    v.transient(padre)
+                v.attributes("-topmost", True)
+            except Exception:
+                pass
+            ancho, alto = 430, 120
+            try:
+                x = padre.winfo_rootx() + max(0, (padre.winfo_width() - ancho) // 2)
+                y = padre.winfo_rooty() + max(0, (padre.winfo_height() - alto) // 2)
+            except Exception:
+                x, y = 260, 220
+            v.geometry("%dx%d+%d+%d" % (ancho, alto, x, y))
+            marco = tk.Frame(v, bg="white", highlightbackground="#b8c7d9", highlightthickness=1)
+            marco.pack(fill="both", expand=True)
+            tk.Label(marco, text="ℹ️", font=("Arial", 21, "bold"),
+                     fg="#1f538d", bg="white").pack(pady=(12, 0))
+            tk.Label(marco, text=mensaje, font=("Arial", 11), bg="white",
+                     fg="#2c3e50", wraplength=390, justify="center").pack(padx=14, pady=(2, 10))
+            v.after(int(ms), v.destroy)
+            try:
+                v.lift()
+            except Exception:
+                pass
+            return v
+        except Exception as e:
+            print("Aviso - letrero temporal:", e)
+            return None
 
     def _ofrecer_cobro(self, id_factura=0, nro_doc=""):
         """Pregunta si la factura ya fue pagada y abre «Registrar Cobro»."""

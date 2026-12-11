@@ -17,6 +17,7 @@ import customtkinter as ctk
 from datetime import datetime
 from conexion import conectar_db, registrar_auditoria, liberar_conexion
 from app_paths import CONFIG_FILE
+import detracciones_compras
 import calendar
 import os
 import sys
@@ -303,6 +304,15 @@ class CalculoImpuestosApp:
         self.lbl_bn_nuevo.pack(anchor="w", padx=10)
         self.lbl_det_compras = ctk.CTkLabel(f_banco, text=f"Detracciones a Prov. (Egresos): {formatear_moneda(0)}", text_color="#c0392b")
         self.lbl_det_compras.pack(anchor="w", padx=10, pady=(2, 0))
+        self.lbl_det_pagadas = ctk.CTkLabel(f_banco, text=f"Pagado al Banco de la Nación: {formatear_moneda(0)}", text_color="#16a085")
+        self.lbl_det_pagadas.pack(anchor="w", padx=10)
+        self.lbl_det_pendientes = ctk.CTkLabel(f_banco, text=f"Detracciones de compras pendientes: {formatear_moneda(0)}", text_color="#c0392b")
+        self.lbl_det_pendientes.pack(anchor="w", padx=10, pady=(0, 4))
+        self.btn_detracciones = ctk.CTkButton(
+            f_banco, text="🧾 Registrar / ver depósitos de detracciones", height=30,
+            font=("Arial", 10, "bold"), fg_color="#1f538d", hover_color="#163b65",
+            command=self.abrir_detracciones_compras)
+        self.btn_detracciones.pack(fill="x", padx=10, pady=(0, 8))
         ctk.CTkLabel(f_banco, text="Ajuste manual de saldo B.N. real (Opcional):", font=("Arial", 10), text_color="#333333").pack(anchor="w", padx=10, pady=(5, 0))
         self.ent_bn_real = ctk.CTkEntry(f_banco, height=25)
         self.ent_bn_real.pack(fill="x", padx=10, pady=(0, 10))
@@ -470,7 +480,8 @@ class CalculoImpuestosApp:
                             if "factura" in str(tipo).lower():
                                 compras_netas += float(sub or 0)
                                 igv_compras += float(imp or 0)
-                            detracciones_compras += float(det or 0)
+                            # Regla SPOT: < 0.50 baja; >= 0.50 sube al sol.
+                            detracciones_compras += float(int(float(det or 0) + 0.5))
                     # ---- RENTA MENSUAL SEGÚN RÉGIMEN (conforme LIR / SUNAT) ----
                     regimen = str(tasas.get("regimen", "MYPE Tributario"))
                     utilidad_bruta = ventas_netas - compras_netas
@@ -553,6 +564,7 @@ class CalculoImpuestosApp:
         self.lbl_bn_ant.configure(text=f"Saldo B.N. Anterior (A tu favor): {formatear_moneda(d['saldo_bn_ant'])}")
         self.lbl_bn_nuevo.configure(text=f"Nuevas Detracciones Ventas: {formatear_moneda(d['detracciones_del_mes'])}")
         self.lbl_det_compras.configure(text=f"Detracciones a Prov. (Egresos): {formatear_moneda(d['detracciones_compras'])}")
+        self._actualizar_resumen_detracciones()
         fondo_sugerido = d['saldo_bn_ant'] + d['detracciones_del_mes']
         self.ent_bn_real.delete(0, tk.END)
         if CONFIG_REGIONAL.get("formato_numero", "1,000.00") == "1.000,00":
@@ -586,6 +598,32 @@ class CalculoImpuestosApp:
         self.lbl_pago_bolsillo.configure(text=f"PAGO EFECTIVO (Bolsillo): {formatear_moneda(pago_bolsillo)}")
         self.lbl_bn_restante.configure(text=f"Nuevo Saldo Banco Nación a favor: {formatear_moneda(bn_restante)}")
         self.lbl_credito_restante.configure(text=f"Nuevo Crédito Fiscal a favor: {formatear_moneda(self.datos_actuales['nuevo_credito_fiscal'])}")
+
+    def _actualizar_resumen_detracciones(self):
+        """Refresca pagado/pendiente de compras del periodo mostrado."""
+        if not self.datos_actuales:
+            return
+        try:
+            import detracciones_compras as dc
+            r = dc.resumen_periodo(self.datos_actuales.get("periodo", ""))
+            self.datos_actuales["detracciones_pagadas"] = r["pagado"]
+            self.datos_actuales["detracciones_pendientes"] = r["pendiente"]
+            self.lbl_det_pagadas.configure(
+                text=f"Pagado al Banco de la Nación: {formatear_moneda(r['pagado'])}")
+            self.lbl_det_pendientes.configure(
+                text=f"Detracciones de compras pendientes: {formatear_moneda(r['pendiente'])}")
+        except Exception as e:
+            print("[Impuestos] resumen detracciones:", e)
+
+    def abrir_detracciones_compras(self):
+        """Ventana de depósitos por lote (una constancia puede cubrir varias facturas)."""
+        try:
+            import detracciones_compras as dc
+            dc.abrir_ventana(self.parent_frame, getattr(self, "usuario_activo", ""),
+                             al_guardar=self._actualizar_resumen_detracciones)
+        except Exception as e:
+            messagebox.showerror("Detracciones de compras",
+                                 "No se pudo abrir la ventana:\n%s" % e)
 
     def guardar_registro(self):
         if not self.datos_actuales:

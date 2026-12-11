@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Soporte de transferencias de Eventos: sin conexiones ni efectos al importar.
 
-La comisión vive en la misma fila que la transferencia y se proyecta como un
+La comisiÃ³n vive en la misma fila que la transferencia y se proyecta como un
 movimiento separado. Nunca se inserta un gasto espejo adicional en Compras.
 """
 import os
@@ -14,7 +14,7 @@ from decimal import Decimal, InvalidOperation
 from queue import Queue, Empty
 import threading
 
-TABLA_COMISION = "tx_comision"  # identidad lógica, NO una tabla SQL
+TABLA_COMISION = "tx_comision"  # identidad lÃ³gica, NO una tabla SQL
 TABLAS_TX = ("transferencias_bancarias", TABLA_COMISION)
 COLUMNAS_TX = (
     "comision NUMERIC DEFAULT 0",
@@ -24,10 +24,10 @@ COLUMNAS_TX = (
 
 
 def asegurar_esquema(conn):
-    """Verifica la BD conectada, no confía en marcas locales ni import/reload.
+    """Verifica la BD conectada, no confÃ­a en marcas locales ni import/reload.
 
-    Usar antes de cualquier escritura en esta conexión. No modifica movimientos.
-    Sólo migra ante columnas ausentes; permisos/red/otros errores se propagan.
+    Usar antes de cualquier escritura en esta conexiÃ³n. No modifica movimientos.
+    SÃ³lo migra ante columnas ausentes; permisos/red/otros errores se propagan.
     """
     with conn.cursor() as c:
         try:
@@ -47,7 +47,7 @@ def asegurar_esquema(conn):
 
 
 def limpiar_marcas(cursor, ids):
-    """Invalida sólo marcas de estas TX, incluidas las de su comisión."""
+    """Invalida sÃ³lo marcas de estas TX, incluidas las de su comisiÃ³n."""
     origenes = [prefijo + tabla for prefijo in ("s:", "sistema:") for tabla in TABLAS_TX]
     cursor.execute("""DELETE FROM conciliacion_bancaria
         WHERE id_movimiento = ANY(%s) AND
@@ -62,7 +62,7 @@ def importe(texto, positivo=False):
     s = str(texto or "").strip()
     s = re.sub(r"^(?:S/\.?|PEN)\s*", "", s, flags=re.I)
     if not re.fullmatch(r"\d+(?:[.,]\d+)*", s):
-        raise ValueError("Ingrese un importe numérico válido.")
+        raise ValueError("Ingrese un importe numÃ©rico vÃ¡lido.")
     if "," in s and "." in s:
         s = s.replace(".", "").replace(",", ".") if s.rfind(",") > s.rfind(".") else s.replace(",", "")
     elif "," in s:
@@ -70,19 +70,19 @@ def importe(texto, positivo=False):
     try:
         valor = Decimal(s)
     except InvalidOperation:
-        raise ValueError("Importe inválido.") from None
+        raise ValueError("Importe invÃ¡lido.") from None
     if not valor.is_finite() or valor < 0 or (positivo and valor <= 0):
-        raise ValueError("El monto debe ser mayor a cero; la comisión no puede ser negativa.")
+        raise ValueError("El monto debe ser mayor a cero; la comisiÃ³n no puede ser negativa.")
     if valor != valor.quantize(Decimal("0.01")):
-        raise ValueError("Use como máximo dos decimales.")
+        raise ValueError("Use como mÃ¡ximo dos decimales.")
     return valor.quantize(Decimal("0.01"))
 
 
 def referencia_valida(texto):
-    """Respeta también las instalaciones ya migradas con VARCHAR(120)."""
+    """Respeta tambiÃ©n las instalaciones ya migradas con VARCHAR(120)."""
     referencia = str(texto or "").strip()
     if len(referencia) > 120:
-        raise ValueError("La referencia admite como máximo 120 caracteres.")
+        raise ValueError("La referencia admite como mÃ¡ximo 120 caracteres.")
     return referencia
 
 
@@ -96,7 +96,7 @@ def fecha_valida(texto):
 
 
 def datos_comprobante(texto, leer_monto):
-    """Extrae sólo pistas explícitas; nunca toma cuenta/operación como monto."""
+    """Extrae sÃ³lo pistas explÃ­citas; nunca toma cuenta/operaciÃ³n como monto."""
     texto = str(texto or "")
     fecha = ""
     for m in re.finditer(r"\b(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})\b", texto):
@@ -108,20 +108,23 @@ def datos_comprobante(texto, leer_monto):
     if not fecha:
         meses = {"ene": 1, "feb": 2, "mar": 3, "abr": 4, "may": 5, "jun": 6,
                  "jul": 7, "ago": 8, "sep": 9, "set": 9, "oct": 10, "nov": 11, "dic": 12}
-        m = re.search(r"\b(\d{1,2})\s*(?:de\s+)?([a-záé]+)\.?\s*(?:de\s+)?(20\d{2})\b", texto, re.I)
+        m = re.search(r"\b(\d{1,2})\s*(?:de\s+)?([a-zÃ¡Ã©]+)\.?\s*(?:de\s+)?(20\d{2})\b", texto, re.I)
         if m and m[2].lower()[:3] in meses:
             try:
                 fecha = datetime(int(m[3]), meses[m[2].lower()[:3]], int(m[1])).strftime("%d/%m/%Y")
             except ValueError:
                 pass
     referencia = ""
-    patron = r"(?:referencia|(?:n[úu]mero|nro\.?|n[°ºo.])\s*(?:de\s*)?(?:operaci[oó]n|transferencia)|c[oó]digo\s*(?:de\s*)?operaci[oó]n|operaci[oó]n)\s*[:#.-]?\s*([A-Z0-9][A-Z0-9-]*\d[A-Z0-9-]*)"
+    patron = (r"(?:referencia|(?:n[Ãºu]mero|nro\.?|n[Â°Âºo.])\s*(?:de\s*)?"
+              r"(?:operaci[oÃ³]n|transferencia|comprobante|documento|constancia)|"
+              r"c[oÃ³]digo\s*(?:de\s*)?operaci[oÃ³]n|operaci[oÃ³]n|comprobante|"
+              r"documento|constancia)\s*[:#.-]?\s*([A-Z0-9][A-Z0-9-]*\d[A-Z0-9-]*)")
     m = re.search(patron, texto, re.I)
     if m:
         referencia = m[1]
     if not referencia:
-        # Respaldo: códigos de operación sin etiqueta (ej. RIMA00184Z10 de BCP)
-        REFERENCIA_GENERICA = (r"\b(?:RIMA|OPE|OP|REF|CONST|NRO)[A-Z0-9]{6,}\b", r"\b\d{8,}\b")
+        # Respaldo: cÃ³digos de operaciÃ³n sin etiqueta (ej. RIMA00184Z10 de BCP)
+        REFERENCIA_GENERICA = (r"\b(?:RIMA|OPE|OP|REF|CONST|COMP|NRO)[A-Z0-9]{6,}\b", r"\b\d{8,}\b")
         for linea in (l.strip() for l in texto.splitlines()):
             for expresion in REFERENCIA_GENERICA:
                 hallado = re.search(expresion, linea.upper())
@@ -130,7 +133,7 @@ def datos_comprobante(texto, leer_monto):
                     break
             if referencia:
                 break
-    # Mantiene etiquetas y montos en líneas separadas como devuelve OCR nativo.
+    # Mantiene etiquetas y montos en lÃ­neas separadas como devuelve OCR nativo.
     lineas = [l.strip() for l in texto.splitlines() if l.strip()]
     monetarias = []
     for i, linea in enumerate(lineas):
@@ -139,13 +142,13 @@ def datos_comprobante(texto, leer_monto):
                 linea += " " + lineas[i + 1]
             monetarias.append(linea)
     principales = [l for l in monetarias if not re.search(r"comis", l, re.I)]
-    # Una comisión aislada no permite inferir el principal transferido.
+    # Una comisiÃ³n aislada no permite inferir el principal transferido.
     monto = leer_monto("\n".join(monetarias)) if principales else 0
     return {"fecha": fecha, "referencia": referencia, "monto": monto}
 
 
 def preparar_imagen_ocr(ruta, maximo=2600):
-    """Recorta el contenido y mejora el contraste de un comprobante pequeño."""
+    """Recorta el contenido y mejora el contraste de un comprobante pequeÃ±o."""
     try:
         from PIL import Image, ImageOps
     except Exception:
@@ -189,7 +192,7 @@ def preparar_imagen_ocr(ruta, maximo=2600):
 
 
 def normalizar_montos_ocr(texto):
-    """Arregla importes que el OCR dejó sin decimales: "S/ 17700" -> "S/ 177.00"."""
+    """Arregla importes que el OCR dejÃ³ sin decimales: "S/ 17700" -> "S/ 177.00"."""
     def arreglar(m):
         prefijo, numero = m.group(1), m.group(2)
         if len(numero) >= 4:
@@ -201,7 +204,7 @@ def normalizar_montos_ocr(texto):
         return texto
 
 def area_contenido_ocr(ruta, margen=25):
-    """(x, y, ancho, alto) en píxeles donde hay tinta en la imagen (o None)."""
+    """(x, y, ancho, alto) en pÃ­xeles donde hay tinta en la imagen (o None)."""
     try:
         from PIL import Image
     except Exception:
@@ -237,7 +240,7 @@ def area_contenido_ocr(ruta, margen=25):
         return None
 
 def imagen_ampliada(ruta, factor=2):
-    """Copia ampliada y con más contraste (mejora el OCR sin volver a escanear)."""
+    """Copia ampliada y con mÃ¡s contraste (mejora el OCR sin volver a escanear)."""
     try:
         from PIL import Image, ImageOps
     except Exception:
@@ -254,7 +257,7 @@ def imagen_ampliada(ruta, factor=2):
         return ""
 
 def copiar_comprobante(ruta, base):
-    """Copia inmutable con UUID, portátil por nombre. No borra originales."""
+    """Copia inmutable con UUID, portÃ¡til por nombre. No borra originales."""
     if not ruta:
         return ""
     if not base or not str(base).strip():
@@ -282,11 +285,11 @@ def leer_comprobante(ruta, extraer_pdf, mod_escaner, fitz_mod=None):
     if texto.strip():
         return texto, ""
     if fitz_mod is None:
-        return "", "No está disponible PyMuPDF para leer el PDF escaneado. Complete los datos manualmente."
+        return "", "No estÃ¡ disponible PyMuPDF para leer el PDF escaneado. Complete los datos manualmente."
     with tempfile.TemporaryDirectory(prefix="tx_ocr_") as carpeta:
         with fitz_mod.open(ruta) as doc:
             if doc.needs_pass:
-                return "", "El PDF está protegido; adjunte una copia sin contraseña o complete los datos manualmente."
+                return "", "El PDF estÃ¡ protegido; adjunte una copia sin contraseÃ±a o complete los datos manualmente."
             partes = []
             for i, pagina in enumerate(doc):
                 imagen = os.path.join(carpeta, str(i) + ".png")
@@ -318,3 +321,4 @@ def ejecutar_sin_tk(parent, trabajo, terminar):
 
     threading.Thread(target=worker, daemon=True).start()
     parent.after(80, consultar)
+

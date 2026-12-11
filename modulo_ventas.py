@@ -1006,6 +1006,87 @@ def porcentaje_detraccion_ventas(total, umbral=None, porcentaje=None, producto=F
     return pct if total > tope + 1e-9 else 0.0
 
 
+def _leer_datos_comprobante_cobro(ruta):
+    """Lectura rápida de un comprobante de cobro.
+
+    1) PDF digital: usa el texto propio (instantáneo y exacto).
+    2) PDF escaneado/foto: usa la IA Gemini (más rápida y precisa que el OCR).
+    3) Respaldo: OCR del sistema.
+    """
+    texto = ""
+    try:
+        if str(ruta).lower().endswith(".pdf"):
+            import fitz
+            doc = fitz.open(str(ruta))
+            texto = "\n".join(p.get_text("text") for p in doc)
+            doc.close()
+    except Exception:
+        texto = ""
+    try:
+        import modulo_compras as _mc
+    except Exception:
+        _mc = None
+    if _mc is not None and len(str(texto or "").strip()) >= 20:
+        try:
+            monto = _mc.monto_del_comprobante(texto)
+            operacion = _mc.extraer_numero_operacion(texto)
+            fecha = _mc.extraer_fecha_comprobante(texto)
+            if monto and float(monto) > 0:
+                return {"texto": texto, "monto": float(monto),
+                        "operacion": operacion or "", "fecha": fecha or "",
+                        "fuente": "PDF"}
+        except Exception as e_pdf:
+            print("Aviso - parseo del PDF del cobro:", e_pdf)
+    # 2) Escaneo/foto: IA primero (conserva los decimales del monto).
+    datos_ia = None
+    monto_ia, op_ia, fecha_ia = 0.0, "", ""
+    try:
+        import ia_gemini
+        import time as _time
+        for _intento_ia in range(2):
+            try:
+                r = ia_gemini.leer_comprobante_pago(str(ruta))
+                d = (r.get("datos") or {}) if r.get("ok") else {}
+                if d:
+                    datos_ia = d
+                    monto_ia = float(d.get("monto") or 0)
+                    op_ia = str(d.get("operacion") or "")
+                    fecha_ia = str(d.get("fecha") or "")
+                    break
+            except Exception as e_ia:
+                print("Aviso - IA del comprobante de cobro:", e_ia)
+            if _intento_ia == 0:
+                _time.sleep(0.8)
+    except Exception as e_ia_imp:
+        print("Aviso - IA del comprobante de cobro:", e_ia_imp)
+    # 3) OCR de apoyo: solo si falta monto/fecha/operación o la operación es
+    #    demasiado corta (el OCR a veces toma 27111 de la fecha 27/11/2026).
+    texto_ocr, monto_ocr, op_ocr, fecha_ocr = "", 0.0, "", ""
+    _necesita_ocr = (datos_ia is None or monto_ia <= 0 or not fecha_ia
+                     or not op_ia
+                     or len(re.sub(r"\D", "", op_ia)) < 6)
+    if _mc is not None and _necesita_ocr:
+        try:
+            texto_ocr = _mc.leer_ocr_windows(str(ruta)) or ""
+            monto_ocr = _mc.monto_del_comprobante(texto_ocr)
+            op_ocr = _mc.extraer_numero_operacion(texto_ocr)
+            fecha_ocr = _mc.extraer_fecha_comprobante(texto_ocr)
+        except Exception as e_ocr:
+            print("Aviso - OCR del comprobante de cobro:", e_ocr)
+    # 4) Combinar: monto de la IA; fecha y operación BCP del OCR etiquetado.
+    _monto = monto_ia if monto_ia > 0 else monto_ocr
+    _op = op_ia or op_ocr
+    _fecha = fecha_ia or fecha_ocr
+    if (texto_ocr and op_ocr
+            and re.search(r"C[OÓ]DIGO\s+DE\s+SOLICITUD|N[UÚ]MERO\s+DE\s+OPERACI[OÓ]N",
+                          texto_ocr, re.IGNORECASE)):
+        _op = op_ocr
+    _fuente = "IA+OCR" if (datos_ia and texto_ocr) else ("IA" if datos_ia else "OCR")
+    return {"texto": texto_ocr, "monto": _monto,
+            "operacion": _op, "fecha": _fecha,
+            "fuente": _fuente if (_monto or _op or _fecha) else ""}
+
+
 class CalendarioNativo(ctk.CTkToplevel):
     def __init__(self, parent, target_entry):
         super().__init__(parent)
@@ -2039,12 +2120,6 @@ class FacturasEmitidasTab:
         self.f_form = ctk.CTkScrollableFrame(frame_split, corner_radius=10, width=330, fg_color="#f8f9fa", border_width=1, border_color="#e0e0e0")
         self.f_form.pack(side="left", fill="y", padx=(0, 15))
 
-        # ✅ Aviso de registrado (letras verdes arriba, 1.5 s)
-        self.lbl_registrado_ventas = ctk.CTkLabel(
-            self.f_form, text="", font=("Arial", 14, "bold"),
-            text_color="#16a34a", height=26, anchor="center")
-        self.lbl_registrado_ventas.pack(fill="x", padx=10, pady=(4, 0))
-
         ctk.CTkButton(self.f_form, text="📂 Cargar PDF y Autocompletar (OCR)",
                       fg_color="#16a085", hover_color="#117a65", font=("Arial", 12, "bold"),
                       command=self.cargar_pdf_venta).pack(fill="x", padx=10, pady=(0, 5))
@@ -2735,15 +2810,8 @@ class FacturasEmitidasTab:
                 id_factura_nueva = 0
             conn.commit()
             cache_sistema.invalidar(); registrar_auditoria(self.app_padre.usuario_activo, "Facturas Emitidas", f"Registró factura {nro_doc} del cliente '{cliente}'")
-            self._mostrar_registrado()
-            # 💰 La pregunta de cobro se abre cuando termina el letrero (1.5 s)
-            try:
-                self.main_root.after(
-                    1600,
-                    lambda: self._ofrecer_cobro(id_factura_nueva, nro_doc),
-                )
-            except Exception:
-                self._ofrecer_cobro(id_factura_nueva, nro_doc)
+            # Sin letrero de éxito: se continúa directo con la pregunta de cobro.
+            self._ofrecer_cobro(id_factura_nueva, nro_doc)
             self.nro_desde_archivo = False
             self.ent_desc.delete(0, tk.END); self.ent_subtotal.delete(0, tk.END); self.ruta_archivo_temp = ""; self.combo_oc.set("--- Sin Orden de Compra ---")
             try: self.ent_total_factura.delete(0, tk.END)
@@ -4667,45 +4735,22 @@ class CuentasPorCobrarTab:
             """🔎 Lee el comprobante con OCR y rellena el monto y el N° de operación."""
             # 🔎 Se importa cada ayudante por separado: si a algún módulo le falta
             #    uno, el OCR igual funciona (antes se cortaba todo y no pasaba nada).
-            leer_ocr_windows = extraer_numero_operacion = monto_del_comprobante = None
+            datos_comp = _leer_datos_comprobante_cobro(ruta)
+            _num = str(datos_comp.get("operacion") or "")
             try:
-                import modulo_compras as _mc
-                leer_ocr_windows = getattr(_mc, "leer_ocr_windows", None)
-                extraer_numero_operacion = getattr(_mc, "extraer_numero_operacion", None)
-                monto_del_comprobante = getattr(_mc, "monto_del_comprobante", None)
-            except Exception as _e_imp:
-                print("[OCR comprobante] aviso al cargar ayudantes:", _e_imp)
-            try:
-                _texto = leer_ocr_windows(ruta) if leer_ocr_windows else ""
-                # si el primer lector devolvió casi nada, se prueba el OCR del sistema
-                if len(str(_texto or "").strip()) < 20:
-                    try:
-                        _texto = escaner.texto_de_resultados(escaner.ocr_paginas([ruta]))
-                    except Exception:
-                        _texto = ""
-            except Exception as _e_ocr:
-                print("[OCR comprobante] error:", _e_ocr)
-                _texto = ""
-            if not _texto.strip():
-                return
-            _num, _monto = "", 0.0
-            try:
-                _num = (extraer_numero_operacion(_texto) or "") if extraer_numero_operacion else ""
-            except Exception:
-                _num = ""
-            try:
-                _monto = (monto_del_comprobante(_texto) or 0.0) if monto_del_comprobante else 0.0
+                _monto = float(datos_comp.get("monto") or 0)
             except Exception:
                 _monto = 0.0
+            _fecha = str(datos_comp.get("fecha") or "")
             _avisos = []
             if _num:
                 try:
                     ent_oper.delete(0, tk.END)
-                    ent_oper.insert(0, str(_num))
+                    ent_oper.insert(0, _num)
                 except Exception:
                     pass
-                _avisos.append("N° de operación: " + str(_num))
-            if _monto and float(_monto) > 0:
+                _avisos.append("N° de operación: " + _num)
+            if _monto > 0:
                 try:
                     ent_monto.delete(0, tk.END)
                     ent_monto.insert(0, formatear_numero_entrada(_monto))
@@ -4715,10 +4760,20 @@ class CuentasPorCobrarTab:
                     actualizar_calc()
                 except Exception:
                     pass
-                _avisos.append("Monto: %.2f" % float(_monto))
+                _avisos.append("Monto: %.2f" % _monto)
+            if _fecha:
+                try:
+                    ent_fecha.delete(0, tk.END)
+                    ent_fecha.insert(0, _fecha)
+                except Exception:
+                    pass
+                _avisos.append("Fecha: " + _fecha)
             if _avisos:
                 try:
-                    lbl_comp.configure(text="📎 " + os.path.basename(ruta) + "   ·   " + " · ".join(_avisos),
+                    _fuente = str(datos_comp.get("fuente") or "")
+                    lbl_comp.configure(text="📎 " + os.path.basename(ruta)
+                                       + "   ·   " + " · ".join(_avisos)
+                                       + ("   ·   " + _fuente if _fuente else ""),
                                        text_color="#1e8449")
                 except Exception:
                     pass
@@ -4926,9 +4981,6 @@ class CuentasPorCobrarTab:
                         % (formatear_moneda(ret_monto), formatear_moneda(fact_monto)))
             if errores:
                 msg += "\n\nAlgunas no se cobraron:\n" + "\n".join(errores[:5])
-            messagebox.showinfo("Éxito", msg,
-                                parent=ventana_para_mensaje(getattr(self, "main_root", None)))
-
         barra = ctk.CTkFrame(v, fg_color="transparent")
         barra.pack(fill="x", padx=16, pady=(0, 12))
         ctk.CTkButton(barra, text="💾 Cobrar las %d facturas" % len(pendientes), height=40,
@@ -5427,45 +5479,22 @@ class CuentasPorCobrarTab:
                 lbl_comp.configure(text="Sin comprobante cargado", text_color="#999999")
 
         def aplicar_ocr(ruta):
-            leer_ocr_windows = extraer_numero_operacion = monto_del_comprobante = None
+            datos_comp = _leer_datos_comprobante_cobro(ruta)
+            _num = str(datos_comp.get("operacion") or "")
             try:
-                import modulo_compras as _mc
-                leer_ocr_windows = getattr(_mc, "leer_ocr_windows", None)
-                extraer_numero_operacion = getattr(_mc, "extraer_numero_operacion", None)
-                monto_del_comprobante = getattr(_mc, "monto_del_comprobante", None)
-            except Exception as e_imp:
-                print("[OCR comprobante] aviso al cargar ayudantes:", e_imp)
-            try:
-                _texto = leer_ocr_windows(ruta) if leer_ocr_windows else ""
-                # si el primer lector devolvió casi nada, se prueba el OCR del sistema
-                if len(str(_texto or "").strip()) < 20:
-                    try:
-                        _texto = escaner.texto_de_resultados(escaner.ocr_paginas([ruta]))
-                    except Exception:
-                        _texto = ""
-            except Exception as e_ocr:
-                print("[OCR comprobante] error:", e_ocr)
-                _texto = ""
-            if not _texto.strip():
-                return
-            _num, _monto = "", 0.0
-            try:
-                _num = (extraer_numero_operacion(_texto) or "") if extraer_numero_operacion else ""
-            except Exception:
-                _num = ""
-            try:
-                _monto = (monto_del_comprobante(_texto) or 0.0) if monto_del_comprobante else 0.0
+                _monto = float(datos_comp.get("monto") or 0)
             except Exception:
                 _monto = 0.0
+            _fecha = str(datos_comp.get("fecha") or "")
             _avisos = []
             if _num:
                 try:
                     ent_oper.delete(0, tk.END)
-                    ent_oper.insert(0, str(_num))
+                    ent_oper.insert(0, _num)
                 except Exception:
                     pass
-                _avisos.append("N° de operación: " + str(_num))
-            if _monto and float(_monto) > 0:
+                _avisos.append("N° de operación: " + _num)
+            if _monto > 0:
                 try:
                     ent_monto.delete(0, tk.END)
                     ent_monto.insert(0, formatear_numero_entrada(_monto))
@@ -5475,10 +5504,20 @@ class CuentasPorCobrarTab:
                     actualizar_calc()
                 except Exception:
                     pass
-                _avisos.append("Monto: %.2f" % float(_monto))
+                _avisos.append("Monto: %.2f" % _monto)
+            if _fecha:
+                try:
+                    ent_fecha.delete(0, tk.END)
+                    ent_fecha.insert(0, _fecha)
+                except Exception:
+                    pass
+                _avisos.append("Fecha: " + _fecha)
             if _avisos:
                 try:
-                    lbl_comp.configure(text="📎 " + os.path.basename(ruta) + "   ·   " + " · ".join(_avisos),
+                    _fuente = str(datos_comp.get("fuente") or "")
+                    lbl_comp.configure(text="📎 " + os.path.basename(ruta)
+                                       + "   ·   " + " · ".join(_avisos)
+                                       + ("   ·   " + _fuente if _fuente else ""),
                                        text_color="#1e8449")
                 except Exception:
                     pass
@@ -5633,8 +5672,6 @@ class CuentasPorCobrarTab:
                 _msg_cobro += (chr(10) + "Retención cliente: %s (%s%%)   ·   Factoring banco: %s (%s%%)"
                                % (formatear_moneda(ret_monto), ("%g" % ret_pct),
                                   formatear_moneda(fact_monto), ("%g" % fact_pct)))
-            messagebox.showinfo("Éxito", _msg_cobro,
-                                parent=ventana_para_mensaje(getattr(self, "main_root", None)))
             self._refrescar_listas_cobro()
 
         barra = ctk.CTkFrame(v, fg_color="transparent")
@@ -5944,7 +5981,7 @@ class CuentasPorCobrarTab:
             return None
 
         def calcular_totales():
-            cli_filtro = combo_cli.get()
+            cli_filtro = combo_cli.get().strip()
             d_desde = convertir_a_fecha(ent_desde.get())
             d_hasta = convertir_a_fecha(ent_hasta.get())
             
@@ -5975,7 +6012,7 @@ class CuentasPorCobrarTab:
                     if not enlace_sunat and not arch_ruta: continue
                     if est_sunat and "Anulada" in str(est_sunat): continue
                     
-                    if cli_filtro != "Todos" and cli != cli_filtro: continue
+                    if cli_filtro != "Todos" and str(cli or "").strip() != cli_filtro: continue
                     
                     f_dt = convertir_a_fecha(str(fecha))
                     if d_desde and d_hasta:

@@ -433,7 +433,9 @@ PROMPT = (
     '- "ruc_cliente": los 11 dígitos del RUC del RECEPTOR o ADQUIRIENTE (la empresa compradora). Si no se ve, "".\n'
     '- "cliente": razón social del RECEPTOR o ADQUIRIENTE. Si no se ve, "".\n'
     '- "total": importe TOTAL a pagar CON IGV incluido, número decimal (ej. 1180.00). Si no se ve, 0.\n'
-    '- "subtotal": valor de venta SIN IGV, número decimal. Si no se ve, 0.\n'
+    '- "subtotal": valor de venta GRAVADO SIN IGV (Op. Gravada), número decimal. Si no se ve, 0.\n'
+    '- "op_gravada": importe de la Operación Gravada (base que sí lleva IGV). Si no se ve, 0.\n'
+    '- "op_exonerada": importe de la Operación Exonerada (parte que NO lleva IGV). Si no se ve, 0.\n'
     '- "igv": importe del IGV, número decimal. Si no se ve, 0.\n'
     '- "igv_porcentaje": 18, 10.5, 10 o 0, según el comprobante (restaurantes pueden usar 10.5 o 10).\n'
     '- "recargo_consumo": importe del recargo al consumo si está impreso, si no 0.\n'
@@ -488,6 +490,8 @@ PROMPT_PAGO = (
     "número decimal. Si no se ve, 0.\n"
     '- "operacion": número de operación / transacción / referencia / constancia, tal como está impreso, '
     "sin agregar ceros (ej. \"06893632\"). Si no se ve, \"\".\n"
+    '- "referencia": número de comprobante / transferencia / documento si aparece con una etiqueta '
+    'distinta de "operación"; si no, "".\n'
     '- "beneficiario": nombre de la persona o empresa a la que se ENVIÓ/TRANSFIRIÓ '
     "(«Enviado a», «Beneficiario», «Destinatario»). Si no se ve, \"\".\n"
     '- "ordenante": nombre de quien ENVÍA/PAGA («Desde», «Ordenante», «Remitente», '
@@ -771,18 +775,30 @@ def normalizar_datos(crudo, texto_ocr=""):
     subtotal = _monto(crudo.get("subtotal"))
     igv = _monto(crudo.get("igv"))
     recargo = _monto(crudo.get("recargo_consumo"))
+    op_exonerada = _monto(crudo.get("op_exonerada"))
+    op_gravada = _monto(crudo.get("op_gravada"))
+    if op_gravada > 0:
+        subtotal = op_gravada
     es_factura = (tipo_documento.startswith("Factura")
                   or (tipo_documento.startswith("Boleta") and "18%" in tipo_documento))
     tasa = 0.105 if "10.5%" in tipo_documento else (
         0.10 if "10%" in tipo_documento else 0.18)
 
     # 🧮 El programa calcula la base y el IGV a partir del TOTAL con IGV.
+    #    La Op. Exonerada no lleva IGV: se resta antes de calcular la base.
     if es_factura:
         if total <= 0 and subtotal > 0:
-            total = round(subtotal * (1.0 + tasa), 2)
+            total = round(subtotal + op_exonerada + igv, 2)
         if total > 0:
-            if subtotal > 0 and igv > 0 and abs(subtotal + igv - total) <= 0.10:
-                pass          # los tres cuadran: se conservan para mostrarlos
+            if (op_exonerada > 0 and subtotal > 0 and igv > 0
+                    and abs(subtotal + igv + op_exonerada - total) <= 0.10):
+                pass          # base gravada + IGV + exonerada = total impreso
+            elif subtotal > 0 and igv > 0 and op_exonerada <= 0 \
+                    and abs(subtotal + igv - total) <= 0.10:
+                pass
+            elif op_exonerada > 0:
+                base = round((total - op_exonerada - recargo) / (1.0 + tasa), 2)
+                subtotal, igv = base, round(total - op_exonerada - base - recargo, 2)
             elif subtotal > 0 and abs(subtotal * (1.0 + tasa) - total) <= 0.10:
                 igv = round(total - subtotal, 2)
             else:
@@ -792,11 +808,11 @@ def normalizar_datos(crudo, texto_ocr=""):
                     else round(total / (1.0 + tasa), 2)
                 subtotal, igv = base, round(total - base - recargo, 2)
         elif subtotal > 0:
-            total = round(subtotal + igv, 2)
+            total = round(subtotal + igv + op_exonerada, 2)
     else:
         if total <= 0 and subtotal > 0:
-            total = subtotal
-        subtotal, igv = total, 0.0
+            total = subtotal + op_exonerada
+        subtotal, igv = total - op_exonerada, 0.0
 
     proveedor = " ".join(str(crudo.get("proveedor") or "").split()).strip()
     cliente = " ".join(str(crudo.get("cliente") or "").split()).strip()
@@ -819,6 +835,8 @@ def normalizar_datos(crudo, texto_ocr=""):
         "subtotal": round(subtotal, 2),
         "igv": round(igv, 2),
         "total": round(total, 2),
+        "op_gravada": round(subtotal, 2),
+        "op_exonerada": round(op_exonerada, 2),
         "recargo": round(recargo, 2),
         "titulo": titulo,
         "detraccion": round(detraccion, 2),
@@ -856,6 +874,9 @@ def normalizar_pago(crudo, texto_ocr=""):
         "comision": _monto(crudo.get("comision")),
         "total_cobrado": _monto(crudo.get("total_cobrado")),
         "operacion": _numero_operacion(crudo.get("operacion")),
+        "referencia": _numero_operacion(
+            crudo.get("referencia") or crudo.get("numero_comprobante")
+            or crudo.get("comprobante") or crudo.get("numero_documento") or ""),
         "beneficiario": " ".join(str(crudo.get("beneficiario") or "").split()).strip(),
         "ordenante": " ".join(str(crudo.get("ordenante") or "").split()).strip(),
         "titular": " ".join(str(crudo.get("titular") or "").split()).strip(),
@@ -1329,6 +1350,12 @@ def leer_comprobante_pago(ruta, config=None, max_paginas=1, cliente=None,
         except Exception as e:
             detalle_error = str(e)
             errores.append("%s: %s" % (modelo, detalle_error[:180]))
+            # 429/RESOURCE_EXHAUSTED: la cuota de ese modelo ya se agotó.
+            #   No tiene sentido seguir esperando otros modelos (el usuario
+            #   necesita el OCR de inmediato). Se sale y se usa el OCR.
+            if any(marca in detalle_error.upper() for marca in (
+                    "429", "RESOURCE_EXHAUSTED", "QUOTA")):
+                break
             # 503/UNAVAILABLE es saturación temporal del modelo: se pasa al
             # siguiente sin gastar la lectura ni el tiempo de espera.
             if any(marca in detalle_error.upper() for marca in (

@@ -963,10 +963,11 @@ def comision_del_comprobante(texto):
     return 0.0
 
 
-def datos_de_comprobante(ruta):
+def datos_de_comprobante(ruta, max_segundos=None):
     """Extrae monto, fecha, N° de operación y N° de facturas del comprobante."""
     try:
-        texto = _ocr_comprobante_con_reintentos([str(ruta)]) or ""
+        texto = _ocr_comprobante_con_reintentos(
+            [str(ruta)], max_segundos=max_segundos) or ""
     except Exception:
         texto = ""
     if not str(texto or "").strip():
@@ -2789,6 +2790,46 @@ def _precalentar_cache_meses(tablas=("facturas_emitidas", "facturas_recibidas"),
 # =========================================================
 # 🔎 OCR del sistema (compatibilidad con Ventas y Compras)
 # =========================================================
+def dias_credito_desde_texto(texto):
+    """Días de crédito impresos: 'Crédito a 30 días', 'Plazo 30 días', etc."""
+    t = " ".join(str(texto or "").upper().split())
+    if not t:
+        return 0
+    m = re.search(r"(?:CR[EÉ]DITO|CREDITO|PLAZO)\D{0,25}(\d{1,3})\s*(?:DIAS?|D[IÍ]AS?)", t)
+    if not m:
+        m = re.search(r"(\d{1,3})\s*(?:DIAS?|D[IÍ]AS?)\s*(?:DE\s*)?(?:CR[EÉ]DITO|CREDITO)", t)
+    if m:
+        n = int(m.group(1))
+        return n if 0 < n <= 365 else 0
+    return 0
+
+
+def detraccion_desde_texto(texto):
+    """(porcentaje, monto) de detracción impresos, o (0, 0)."""
+    t = " ".join(str(texto or "").upper().split())
+    if not t:
+        return 0.0, 0.0
+    pct = 0.0
+    m = re.search(r"DETRACCI[OÓ]N[^0-9%]{0,30}(\d{1,2}(?:[.,]\d{1,2})?)\s*%", t)
+    if m:
+        try:
+            pct = float(m.group(1).replace(",", "."))
+        except Exception:
+            pct = 0.0
+    if pct <= 0 and re.search(r"(?:OPERACI[OÓ]N\s+)?SUJET[OA]\s+A\s+DETRACCI[OÓ]N", t):
+        pct = 12.0
+    monto = 0.0
+    m2 = re.search(r"DETRACCI[OÓ]N.{0,50}?(?:S/\.?|S/)\s*([0-9][0-9.,]*)", t)
+    if m2:
+        try:
+            monto = float(_a_numero(m2.group(1)) or 0)
+        except Exception:
+            monto = 0.0
+    if pct > 0 and monto <= 0:
+        monto = 0.0
+    return (pct, monto)
+
+
 def leer_ocr_windows(ruta, idiomas="es-PE,es-MX,es-ES,en-US", dpi=250):
     """Texto del comprobante usando el OCR del sistema (Windows/macOS).
 
@@ -2819,6 +2860,11 @@ def extraer_fecha_comprobante(texto, formato="DD/MM/AAAA"):
     if not str(texto or "").strip():
         return ""
     plano = " ".join(str(texto).upper().split())
+    # El OCR de los vouchers confunde "11" con "II" (Viernes, II Diciembre).
+    plano = re.sub(
+        r"\b(?:II|I1|1I)\s+(?=(?:ENERO|FEBRERO|MARZO|ABRIL|MAYO|JUNIO|JULIO|"
+        r"AGOSTO|SETIEMBRE|SEPTIEMBRE|OCTUBRE|NOVIEMBRE|DICIEMBRE|ENE|FEB|MAR|"
+        r"ABR|MAY|JUN|JUL|AGO|SET|SEP|OCT|NOV|DIC)\b)", "11 ", plano)
     meses = {"ENERO": 1, "FEBRERO": 2, "MARZO": 3, "ABRIL": 4, "MAYO": 5, "JUNIO": 6,
              "JULIO": 7, "AGOSTO": 8, "SETIEMBRE": 9, "SEPTIEMBRE": 9, "OCTUBRE": 10,
              "NOVIEMBRE": 11, "DICIEMBRE": 12,
@@ -2831,6 +2877,10 @@ def extraer_fecha_comprobante(texto, formato="DD/MM/AAAA"):
     # El día debe ser 1-31: con \d{1,2} el "00" de un importe ("120.00")
     # se tomaba como día y arruinaba la lectura de "Domingo 08 Noviembre 2026".
     escrito = re.compile(r"\b(0?[1-9]|[12]\d|3[01])\s+(?:DE\s+)?([A-Z\u00c1\u00c9\u00cd\u00d3\u00da\u00d1]{3,})\s+(?:DE\s+|DEL\s+)?(\d{2,4})\b")
+    # Recibo por honorarios escaneado: "08 de Diciembre / Fecha de emisión / del 2026"
+    escrito_partido = re.compile(
+        r"\b(0?[1-9]|[12]\d|3[01])\s+DE\s+([A-Z\u00c1\u00c9\u00cd\u00d3\u00da\u00d1]{3,})\s+"
+        r"(?:FECHA\s+DE\s+EMISI[OÓ]N\s+)?(?:DE\s+|DEL\s+)?(\d{2,4})\b")
 
     import datetime as _dt
     _hoy = _dt.date.today()
@@ -2849,7 +2899,7 @@ def extraer_fecha_comprobante(texto, formato="DD/MM/AAAA"):
             fecha = _fecha_valida(*encontrado.groups())
             if fecha and _plausible(fecha):
                 return _formatear_fecha(*fecha, formato=formato)
-        encontrado = escrito.search(trozo)
+        encontrado = escrito.search(trozo) or escrito_partido.search(trozo)
         if encontrado and encontrado.group(2) in meses:
             fecha = _fecha_valida(encontrado.group(1), meses[encontrado.group(2)], encontrado.group(3))
             if fecha and _plausible(fecha):
@@ -2874,7 +2924,7 @@ def extraer_fecha_comprobante(texto, formato="DD/MM/AAAA"):
         fecha = _fecha_valida(*encontrado.groups())
         if fecha and _plausible(fecha):
             return _formatear_fecha(*fecha, formato=formato)
-    for encontrado in escrito.finditer(plano):
+    for encontrado in list(escrito.finditer(plano)) + list(escrito_partido.finditer(plano)):
         if encontrado.group(2) in meses:
             fecha = _fecha_valida(encontrado.group(1), meses[encontrado.group(2)], encontrado.group(3))
             if fecha and _plausible(fecha):
@@ -2905,6 +2955,11 @@ def extraer_numero_operacion(texto):
             for _n in re.findall(r"\d{8,12}", _m_op.group(1)):
                 return _n
     plano = " ".join(str(texto).upper().split())
+    # El OCR de los vouchers confunde "11" con "II" (Viernes, II Diciembre).
+    plano = re.sub(
+        r"\b(?:II|I1|1I)\s+(?=(?:ENERO|FEBRERO|MARZO|ABRIL|MAYO|JUNIO|JULIO|"
+        r"AGOSTO|SETIEMBRE|SEPTIEMBRE|OCTUBRE|NOVIEMBRE|DICIEMBRE|ENE|FEB|MAR|"
+        r"ABR|MAY|JUN|JUL|AGO|SET|SEP|OCT|NOV|DIC)\b)", "11 ", plano)
     patrones = (
         r"(?:N(?:RO|R|\u00ba|\u00b0|O)?\.?\s*[\u00ba\u00b0]?\s*:?\s*(?:DE\s+|DEL\s+)?)?"
         r"(?:OPERACI[O\u00d3]N|TRANSACCI[O\u00d3]N|TRANSFERENCIA|REFERENCIA|CONSTANCIA|"
@@ -4012,6 +4067,13 @@ def _escanear_con_progreso(parent, etiqueta, mod_escaner, *args, **kwargs):
                 prog.destroy()
             except Exception:
                 pass
+        if parent is not None:
+            try:
+                parent.deiconify()
+                parent.lift()
+                parent.focus_force()
+            except Exception:
+                pass
 
 
 def _pick_comprobante(parent):
@@ -4365,7 +4427,7 @@ def _ejecutar_ocr_con_aviso(parent, tarea, al_terminar, mensaje=None):
         al_terminar(estado.get("valor"), estado.get("error"))
 
 
-def _ocr_comprobante_con_reintentos(paginas, intentos=3):
+def _ocr_comprobante_con_reintentos(paginas, intentos=3, max_segundos=None):
     """OCR rápido y preciso de comprobantes de pago bancarios.
 
     Los vouchers tienen mucho fondo y letra clara. Se recorta la zona central,
@@ -4374,6 +4436,7 @@ def _ocr_comprobante_con_reintentos(paginas, intentos=3):
     devuelve los tres datos se usa una versión de la página completa.
     """
     import time as _time
+    inicio = _time.time()
 
     paginas = [str(p) for p in (paginas or []) if p and os.path.exists(str(p))]
     if not paginas:
@@ -4498,6 +4561,8 @@ def _ocr_comprobante_con_reintentos(paginas, intentos=3):
     try:
         import escaner as _esc
         for variante in variantes:
+            if max_segundos and (_time.time() - inicio) > max_segundos:
+                break
             try:
                 texto = _esc.texto_de_resultados(_esc.ocr_paginas([variante])) or ""
             except Exception as e_ocr:
@@ -4648,17 +4713,43 @@ class FacturasRecibidasTab:
     # multifuncional. Si la IA no está disponible o falla, se usa el OCR del
     # sistema (el flujo anterior) sin perder nada.
     # =========================================================
+    @staticmethod
+    def _fecha_emision_texto(texto):
+        """Fecha de emisión leída del texto OCR, para no confundirla con la del servicio."""
+        try:
+            m = re.search(
+                r"Fecha\s+de\s+Emisi[oó]n[^0-9]{0,20}(\d{1,2})[/\-.](\d{1,2})[/\-.](\d{2,4})",
+                str(texto or ""), re.IGNORECASE)
+            if not m:
+                return ""
+            d, mes, anio = m.groups()
+            if len(anio) == 2:
+                anio = "20" + anio
+            return _fecha_dd_mm_aaaa("%s/%s/%s" % (d.zfill(2), mes.zfill(2), anio)) or ""
+        except Exception:
+            return ""
+
     def _leer_comprobante_ia(self, ruta, texto_ocr=""):
-        """Devuelve (datos, meta). datos=None si la IA no pudo leer."""
+        """Devuelve (datos, meta). datos=None si la IA no pudo leer.
+
+        La IA tiene un tope corto (12 s): si Gemini está saturado no se queda
+        esperando 45 s; se usa el OCR. La fecha de emisión del OCR manda sobre
+        la que devuelva la IA (algunos recibos traen otra fecha en la descripción).
+        """
         if ia_gemini is None:
             return None, {"ok": False, "error": "El módulo de IA (ia_gemini.py) no está instalado."}
         try:
-            resultado = ia_gemini.leer_comprobante(ruta, texto_ocr=texto_ocr)
+            resultado = ia_gemini.leer_comprobante(ruta, texto_ocr=texto_ocr,
+                                                   timeout_ms=10000)
         except Exception as e:
             print("Aviso - lectura con IA Gemini:", e)
-            return None, {"ok": False, "error": str(e)}
+            return None, {"ok": False, "error": str(e), "clave_configurada": True}
         if resultado.get("ok") and resultado.get("datos"):
-            return _ajustar_datos_ia(resultado["datos"]), resultado
+            datos = _ajustar_datos_ia(resultado["datos"])
+            _fecha_ocr = self._fecha_emision_texto(texto_ocr)
+            if _fecha_ocr:
+                datos["fecha"] = _fecha_ocr
+            return datos, resultado
         return None, resultado
 
     def _asegurar_proveedor_ia(self, datos):
@@ -5396,6 +5487,18 @@ class FacturasRecibidasTab:
             if datos.get("fecha"):
                 self.ent_fecha.delete(0, tk.END)
                 self.ent_fecha.insert(0, str(datos["fecha"]))
+            # 🗓️ Días de crédito: primero la IA; si no lo trajo, se busca en el
+            #    texto OCR (“Crédito a 30 días”, “Plazo 60 días”, etc.).
+            try:
+                _texto_doc = str((getattr(self, "_escaneo_actual", {}) or {}).get("texto", "") or "")
+                _dias_doc = int(_a_numero(datos.get("dias_credito")) or 0)
+                if _dias_doc <= 0:
+                    _dias_doc = dias_credito_desde_texto(_texto_doc)
+                if _dias_doc > 0:
+                    self.ent_dias.delete(0, tk.END)
+                    self.ent_dias.insert(0, str(_dias_doc))
+            except Exception as e_dias:
+                print("Aviso - días de crédito:", e_dias)
             if datos.get("proveedor"):
                 _prov = datos["proveedor"]
                 # el lector puede devolver (ruc, nombre) o "RUC NOMBRE"
@@ -5499,6 +5602,13 @@ class FacturasRecibidasTab:
                     total_doc = _a_numero(datos.get("total"))
                     if det_pct <= 0 and det_monto > 0 and total_doc > 0:
                         det_pct = round(det_monto / total_doc * 100.0, 2)
+                    if det_pct <= 0:
+                        _pct_txt, _monto_txt = detraccion_desde_texto(
+                            str((getattr(self, "_escaneo_actual", {}) or {}).get("texto", "") or ""))
+                        if _pct_txt > 0:
+                            det_pct = _pct_txt
+                        if det_monto <= 0 and _monto_txt > 0:
+                            det_monto = _monto_txt
                     if det_pct > 0:
                         self.ent_detraccion.delete(0, tk.END)
                         self.ent_detraccion.insert(0, formatear_numero_entrada(det_pct))
@@ -5584,15 +5694,9 @@ class FacturasRecibidasTab:
                     return
                 print("Aviso - IA Gemini:", (meta_ia or {}).get("error"))
                 if (meta_ia or {}).get("clave_configurada"):
-                    # La clave está puesta pero Google no respondió (sin internet,
-                    # modelo no disponible, etc.): se avisa UNA vez y se sigue con OCR.
-                    if not getattr(self, "_aviso_fallo_ia", False):
-                        self._aviso_fallo_ia = True
-                        messagebox.showwarning(
-                            "IA no disponible",
-                            "No se pudo leer con IA Gemini:\n\n%s\n\n"
-                            "Se usará el OCR del sistema." % str((meta_ia or {}).get("error") or "")[:300],
-                            parent=ventana_para_mensaje(getattr(self, "main_root", None)))
+                    # La IA puede estar saturada (503). Se sigue con OCR sin
+                    # bloquear al usuario con un cuadro de "IA no disponible".
+                    print("Aviso - IA Gemini:", str((meta_ia or {}).get("error") or "")[:300])
                 else:
                     messagebox.showwarning(
                         "IA sin configurar",
@@ -7560,9 +7664,16 @@ class FacturasRecibidasTab:
             print("Aviso - categorías de gastos del Banco:", e)
         sistema = [str(c).strip() for c in (getattr(cache_sistema, "categorias_generales", []) or [])
                    if str(c).strip()]
-        # 🧾 Categorías ya usadas en facturas registradas: si el usuario escribió
-        #    una categoría nueva en el combo, debe seguir apareciendo al reabrir
-        #    el módulo aunque no esté en la lista configurada.
+        # 🧾 Categorías ya usadas en facturas registradas: se mantienen, salvo
+        #    que el usuario las haya eliminado en el gestor.
+        _eliminadas_cat = set()
+        _cat_eliminada = lambda _c: False
+        try:
+            from modulo_banco import cargar_categorias_eliminadas, categoria_gasto_eliminada
+            _eliminadas_cat = cargar_categorias_eliminadas()
+            _cat_eliminada = categoria_gasto_eliminada
+        except Exception:
+            pass
         try:
             conn_cat = conectar_db(silencioso=True)
             if conn_cat:
@@ -7573,12 +7684,18 @@ class FacturasRecibidasTab:
                             "WHERE categoria IS NOT NULL AND TRIM(categoria) <> ''")
                         for (cat_usada,) in cur_cat.fetchall():
                             cat_usada = str(cat_usada or "").strip()
-                            if cat_usada and cat_usada not in cats:
+                            if (cat_usada and cat_usada not in cats
+                                    and not _cat_eliminada(cat_usada, _eliminadas_cat)):
                                 cats.append(cat_usada)
                 finally:
                     liberar_conexion(conn_cat)
         except Exception as e_cat:
             print("Aviso - categorías usadas en facturas:", e_cat)
+        try:
+            sistema = [c for c in sistema
+                       if not _cat_eliminada(c, _eliminadas_cat)]
+        except Exception:
+            pass
         return sorted(dict.fromkeys(base_cats + cats + sistema), key=_clave_categoria)
 
     def cargar_categorias(self):
@@ -12497,72 +12614,42 @@ class CuentasPorPagarTab:
                 except Exception:
                     pass
                 return ""
-            # ⚡ OCR rápido primero: si ya trae operación, fecha y monto,
-            #    no hacemos esperar 25-30 s a la IA. La IA queda como respaldo
-            #    para comprobantes que el OCR no logre leer completos.
-            _texto_ocr_previo = ""
-            try:
-                _texto_ocr_previo = leer_ocr_windows(_pags[0]) or ""
-            except Exception as e_ocr_fast:
-                print("[Escáner comprobante] OCR rápido:", e_ocr_fast)
-            if _texto_ocr_previo.strip():
+            # ⚡ Híbrido: se lanza la IA en segundo plano y el OCR en paralelo.
+            #    Si la IA responde a tiempo se usa la IA; si Gemini está saturado
+            #    se usa el OCR sin hacer esperar 20-30 segundos.
+            import threading
+            _ia_holder = {"done": False, "datos": None}
+
+            def _ia_bg():
                 try:
-                    _num_ocr = extraer_numero_operacion(_texto_ocr_previo) or ""
-                    _fecha_ocr = extraer_fecha_comprobante(_texto_ocr_previo) or ""
-                    _monto_ocr = float(monto_del_comprobante(_texto_ocr_previo) or 0)
-                    _com_ocr = float(comision_del_comprobante(_texto_ocr_previo) or 0)
-                except Exception:
-                    _num_ocr, _fecha_ocr, _monto_ocr, _com_ocr = "", "", 0.0, 0.0
-                if _num_ocr and _fecha_ocr and _monto_ocr > 0:
-                    _tercero_ocr = ""
-                    try:
-                        _tercero_ocr = nombre_tercero_desde_texto(_texto_ocr_previo)
-                    except Exception:
-                        _tercero_ocr = ""
-                    _datos_anterior = getattr(self, "_pago_datos_ia", {})
-                    try:
-                        self._pago_datos_ia = ({"beneficiario": _tercero_ocr}
-                                               if _tercero_ocr else {})
-                        try:
-                            al_terminar(_pags[0], _num_ocr, _fecha_ocr,
-                                        _monto_ocr, _com_ocr)
-                        except TypeError:
-                            try:
-                                al_terminar(_pags[0], _num_ocr, _fecha_ocr, _monto_ocr)
-                            except TypeError:
-                                try:
-                                    al_terminar(_pags[0], _num_ocr, _fecha_ocr)
-                                except TypeError:
-                                    al_terminar(_pags[0])
-                    finally:
-                        self._pago_datos_ia = _datos_anterior
-                    return _pags[0]
-            # 🤖 1) Lectura con IA (Gemini): fecha, monto SIN comisión y N° de operación.
-            try:
-                _aviso_ia = self._aviso_pago_ia()
-            except AttributeError:
-                try:
-                    _aviso_ia = self._aviso_procesando(
-                        "🤖 Leyendo el comprobante con IA (Gemini)... espere")
-                except Exception:
-                    _aviso_ia = None
-            try:
-                _datos_ia = _leer_pago_con_ia(_pags[0])
-            finally:
-                try:
-                    self._cerrar_pago_ia(_aviso_ia)
-                except AttributeError:
-                    try:
-                        self._cerrar_aviso(_aviso_ia)
-                    except Exception:
-                        pass
-            if _datos_ia:
-                _num_ia = _datos_ia.get("operacion") or ""
-                _fecha_ia = _datos_ia.get("fecha") or ""
+                    _ia_holder["datos"] = _leer_pago_con_ia(_pags[0])
+                except Exception as e_ia:
+                    print("[Escáner comprobante] IA:", e_ia)
+                finally:
+                    _ia_holder["done"] = True
+
+            _ia_thread = threading.Thread(target=_ia_bg, daemon=True)
+            _ia_thread.start()
+
+            def _aplicar_ia(_datos_ia):
+                if not _datos_ia:
+                    return False
+                _num_ia = _datos_ia.get("operacion") or extraer_numero_operacion(_texto_ocr_previo) or ""
+                _fecha_ia = _datos_ia.get("fecha") or extraer_fecha_comprobante(_texto_ocr_previo) or ""
                 _monto_ia = _datos_ia.get("monto") or 0.0
                 _com_ia = _datos_ia.get("comision") or 0.0
-                # 🤖 Marca para que la ventana de pago sepa que el importe viene
-                #    de la IA (con decimales) y NO se recorte contra el saldo.
+                try:
+                    _monto_txt_ia = float(monto_del_comprobante(_texto_ocr_previo) or 0)
+                    if not _monto_ia:
+                        _monto_ia = _monto_txt_ia
+                    elif (_monto_txt_ia > 0
+                          and abs(float(_monto_ia) - _monto_txt_ia * 100) < 0.01):
+                        # OCR perdió el separador decimal (8496 por 84.96).
+                        _monto_ia = _monto_txt_ia
+                    if not _com_ia:
+                        _com_ia = float(comision_del_comprobante(_texto_ocr_previo) or 0)
+                except Exception:
+                    pass
                 _ia_anterior = getattr(self, "_pago_monto_ia", False)
                 _datos_anterior = getattr(self, "_pago_datos_ia", {})
                 try:
@@ -12585,21 +12672,12 @@ class CuentasPorPagarTab:
                     _traer_ventana_al_frente()
                 except Exception:
                     pass
-                return _pags[0]
+                return True
 
-            def _ocr_pago():
-                if _texto_ocr_previo.strip():
-                    return _texto_ocr_previo
-                return _ocr_comprobante_con_reintentos(_pags)
-
-            def _aplicar_ocr_pago(_texto_ocr, _error=None):
-                if _error:
-                    print("[Escáner comprobante] OCR:", _error)
-                    _texto_ocr = ""
+            def _aplicar_ocr(_texto_ocr):
                 _num = _fecha = ""
                 _monto = 0.0
                 try:
-                    from modulo_compras import (extraer_numero_operacion, extraer_fecha_comprobante)
                     _num = extraer_numero_operacion(_texto_ocr)
                     _fecha = extraer_fecha_comprobante(_texto_ocr)
                 except Exception:
@@ -12612,7 +12690,6 @@ class CuentasPorPagarTab:
                     _comision = comision_del_comprobante(_texto_ocr)
                 except Exception:
                     _comision = 0.0
-                # 👤 El OCR también puede traer quién pagó (tercero).
                 _tercero_ocr = ""
                 try:
                     _tercero_ocr = nombre_tercero_desde_texto(_texto_ocr)
@@ -12634,11 +12711,72 @@ class CuentasPorPagarTab:
                                 al_terminar(_pags[0])
                 finally:
                     self._pago_datos_ia = _datos_anterior
-                # 🪟 La ventana del módulo se queda AL FRENTE tras el escaneo
-                _traer_ventana_al_frente()
+                try:
+                    _traer_ventana_al_frente()
+                except Exception:
+                    pass
 
-            _ejecutar_ocr_con_aviso(padre, _ocr_pago, _aplicar_ocr_pago)
+            _texto_ocr_previo = ""
+            try:
+                _texto_ocr_previo = leer_ocr_windows(_pags[0]) or ""
+            except Exception as e_ocr_fast:
+                print("[Escáner comprobante] OCR rápido:", e_ocr_fast)
+
+            _ocr_completo = False
+            if _texto_ocr_previo.strip():
+                try:
+                    _num_ocr = extraer_numero_operacion(_texto_ocr_previo) or ""
+                    _fecha_ocr = extraer_fecha_comprobante(_texto_ocr_previo) or ""
+                    _monto_ocr = float(monto_del_comprobante(_texto_ocr_previo) or 0)
+                    _ocr_completo = bool(_num_ocr and _fecha_ocr and _monto_ocr > 0)
+                except Exception:
+                    _ocr_completo = False
+            if not _ocr_completo:
+                # 📅 Si el OCR rápido no vio la fecha, se prueba una pasada corta
+                #    de OCR dirigida (máx. 8 s) antes de esperar a la IA.
+                try:
+                    _texto_retry = _ocr_comprobante_con_reintentos(
+                        [_pags[0]], max_segundos=8) or ""
+                    if _texto_retry.strip():
+                        _texto_ocr_previo = _texto_retry
+                        _num_ocr = extraer_numero_operacion(_texto_ocr_previo) or ""
+                        _fecha_ocr = extraer_fecha_comprobante(_texto_ocr_previo) or ""
+                        _monto_ocr = float(monto_del_comprobante(_texto_ocr_previo) or 0)
+                        _ocr_completo = bool(_num_ocr and _fecha_ocr and _monto_ocr > 0)
+                except Exception as e_retry_ocr:
+                    print("[Escáner comprobante] OCR dirigido:", e_retry_ocr)
+
+            if _ocr_completo:
+                try:
+                    _ia_thread.join(3.0)
+                except Exception:
+                    pass
+                if _aplicar_ia(_ia_holder.get("datos")):
+                    return _pags[0]
+                _aplicar_ocr(_texto_ocr_previo)
+                return _pags[0]
+
+            # OCR incompleto: se da un poco más de tiempo a la IA y luego se
+            # completa con OCR; nunca se queda colgado 30 s.
+            try:
+                _ia_thread.join(12.0)
+            except Exception:
+                pass
+            if _aplicar_ia(_ia_holder.get("datos")):
+                return _pags[0]
+            if not _texto_ocr_previo.strip():
+                try:
+                    _texto_ocr_previo = _ocr_comprobante_con_reintentos(_pags) or ""
+                except Exception:
+                    _texto_ocr_previo = ""
+            if not _texto_ocr_previo.strip():
+                try:
+                    _texto_ocr_previo = leer_ocr_windows(_pags[0]) or ""
+                except Exception:
+                    _texto_ocr_previo = ""
+            _aplicar_ocr(_texto_ocr_previo)
             return _pags[0]
+
         except Exception as e:
             print("[Escáner comprobante] ERROR:", e)
             try:
@@ -13028,7 +13166,7 @@ class CuentasPorPagarTab:
                 # 📅 Respaldo: si el escaneo no devolvió la fecha, se lee del archivo
                 if not str(fecha_leida or "").strip():
                     try:
-                        _d = datos_de_comprobante(ruta) or {}
+                        _d = datos_de_comprobante(ruta, max_segundos=8) or {}
                         fecha_leida = str(_d.get("fecha") or "")
                         if not str(numero_operacion or "").strip():
                             numero_operacion = str(_d.get("operacion") or "")

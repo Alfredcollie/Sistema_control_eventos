@@ -429,12 +429,12 @@ def cargar_categorias_gastos():
                 cats = {}
                 for principal, categoria in filas:
                     cats.setdefault(str(principal), []).append(str(categoria))
-                return cats
+                return _filtrar_categorias_eliminadas(cats)
             # Primera vez en la nube: subir las categorías que ya existían.
             locales = _categorias_gastos_locales()
             _guardar_categorias_en_bd(cursor, locales)
             conn.commit()
-            return locales
+            return _filtrar_categorias_eliminadas(locales)
         except Exception as e:
             print(f"[Categorías de gastos] No se pudo leer de Supabase: {e}")
             try:
@@ -443,7 +443,7 @@ def cargar_categorias_gastos():
                 pass
         finally:
             liberar_conexion(conn)
-    return _categorias_gastos_locales()
+    return _filtrar_categorias_eliminadas(_categorias_gastos_locales())
 
 
 def guardar_categorias_gastos(cats):
@@ -498,6 +498,226 @@ def guardar_categorias_gastos(cats):
         return False
 
 
+def _separar_categoria_usada(texto):
+    """Convierte una categoría usada en factura («Principal / Sub» o «-») en partes."""
+    t = " ".join(str(texto or "").split()).strip()
+    for separador in (" / ", " - "):
+        if separador in t:
+            principal, sub = t.split(separador, 1)
+            principal, sub = principal.strip(), sub.strip()
+            if principal and sub:
+                return principal, sub
+    return "", ""
+
+
+CATEGORIAS_ELIMINADAS_FILE = os.path.join(str(DATA_DIR), "categorias_gastos_eliminadas.json")
+
+
+def _cargar_eliminadas_locales():
+    try:
+        if os.path.exists(CATEGORIAS_ELIMINADAS_FILE):
+            with open(CATEGORIAS_ELIMINADAS_FILE, "r", encoding="utf-8") as f:
+                datos = json.load(f) or []
+            return {(str(p).strip(), str(s).strip()) for p, s in datos if str(p).strip()}
+    except Exception:
+        pass
+    return set()
+
+
+def _guardar_eliminadas_locales(eliminadas):
+    try:
+        with open(CATEGORIAS_ELIMINADAS_FILE, "w", encoding="utf-8") as f:
+            json.dump(sorted([list(x) for x in eliminadas]), f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+def _asegurar_tabla_categorias_eliminadas(cursor):
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS categorias_gastos_eliminadas (
+            id SERIAL PRIMARY KEY,
+            principal VARCHAR(200) NOT NULL,
+            categoria VARCHAR(200) NOT NULL,
+            UNIQUE (principal, categoria)
+        )
+    """)
+
+
+def cargar_categorias_eliminadas():
+    """Categorías que el usuario eliminó: no deben volver a entrar solas."""
+    eliminadas = _cargar_eliminadas_locales()
+    conn = None
+    try:
+        conn = conectar_db(silencioso=True)
+        if conn:
+            with conn.cursor() as c:
+                _asegurar_tabla_categorias_eliminadas(c)
+                c.execute("SELECT principal, categoria FROM categorias_gastos_eliminadas")
+                for p, s in c.fetchall():
+                    eliminadas.add((str(p or "").strip(), str(s or "").strip()))
+            try:
+                conn.commit()
+            except Exception:
+                pass
+    except Exception:
+        pass
+    finally:
+        try:
+            if conn:
+                liberar_conexion(conn)
+        except Exception:
+            pass
+    return eliminadas
+
+
+def registrar_categoria_eliminada(principal, categoria):
+    p, s = str(principal or "").strip(), str(categoria or "").strip()
+    if not p:
+        return
+    eliminadas = _cargar_eliminadas_locales()
+    eliminadas.add((p, s))
+    _guardar_eliminadas_locales(eliminadas)
+    conn = None
+    try:
+        conn = conectar_db(silencioso=True)
+        if conn:
+            with conn.cursor() as c:
+                _asegurar_tabla_categorias_eliminadas(c)
+                c.execute("INSERT INTO categorias_gastos_eliminadas (principal, categoria) "
+                          "VALUES (%s, %s) ON CONFLICT DO NOTHING", (p, s))
+            conn.commit()
+    except Exception:
+        pass
+    finally:
+        try:
+            if conn:
+                liberar_conexion(conn)
+        except Exception:
+            pass
+
+
+def quitar_categoria_eliminada(principal, categoria):
+    p, s = str(principal or "").strip(), str(categoria or "").strip()
+    if not p:
+        return
+    eliminadas = _cargar_eliminadas_locales()
+    eliminadas.discard((p, s))
+    _guardar_eliminadas_locales(eliminadas)
+    conn = None
+    try:
+        conn = conectar_db(silencioso=True)
+        if conn:
+            with conn.cursor() as c:
+                c.execute("DELETE FROM categorias_gastos_eliminadas WHERE principal=%s AND categoria=%s",
+                          (p, s))
+            conn.commit()
+    except Exception:
+        pass
+    finally:
+        try:
+            if conn:
+                liberar_conexion(conn)
+        except Exception:
+            pass
+
+
+def _filtrar_categorias_eliminadas(cats):
+    """Quita del listado las categorías que el usuario eliminó."""
+    try:
+        eliminadas = cargar_categorias_eliminadas()
+    except Exception:
+        return dict(cats or {})
+    salida = {}
+    for principal, subs in (cats or {}).items():
+        principal = str(principal).strip()
+        if not principal or (principal, "*") in eliminadas:
+            continue
+        limpios = []
+        for sub in (subs or []):
+            sub = str(sub).strip()
+            if sub and (principal, sub) not in eliminadas:
+                limpios.append(sub)
+        if limpios:
+            salida[principal] = limpios
+    return salida
+
+
+def categoria_gasto_eliminada(texto, eliminadas=None):
+    """True si la categoría (en formato Principal / Sub) fue eliminada."""
+    principal, sub = _separar_categoria_usada(texto)
+    if not principal or not sub:
+        return False
+    if eliminadas is None:
+        try:
+            eliminadas = cargar_categorias_eliminadas()
+        except Exception:
+            eliminadas = set()
+    return (principal, sub) in eliminadas or (principal, "*") in eliminadas
+
+
+def migrar_categorias_usadas():
+    """Incorpora al gestor las categorías jerárquicas usadas en facturas.
+
+    Algunas categorías se escribieron en el combo de Compras y quedaron solo
+    guardadas en las facturas; el gestor no las mostraba. Aquí se pasan a la
+    configuración/Supabase para que aparezcan al editar o agregar.
+    """
+    try:
+        conn = conectar_db(silencioso=True)
+        if not conn:
+            return 0
+        usadas = []
+        consultas = (
+            ("SELECT DISTINCT categoria FROM facturas_recibidas "
+             "WHERE categoria IS NOT NULL AND TRIM(categoria) <> ''", False),
+            ("SELECT DISTINCT categoria_suministro FROM pagos_comprobantes "
+             "WHERE categoria_suministro IS NOT NULL AND TRIM(categoria_suministro) <> ''", False),
+            ("SELECT DISTINCT categoria FROM notas_credito_recibidas "
+             "WHERE categoria IS NOT NULL AND TRIM(categoria) <> ''", False),
+            ("SELECT DISTINCT categoria, subcategoria FROM conciliacion_bancaria "
+             "WHERE categoria IS NOT NULL AND TRIM(categoria) <> ''", True),
+        )
+        try:
+            with conn.cursor() as c:
+                for sql, es_par in consultas:
+                    try:
+                        c.execute(sql)
+                        for fila in c.fetchall():
+                            if es_par:
+                                p, s = str(fila[0] or "").strip(), str(fila[1] or "").strip()
+                                if p and s:
+                                    usadas.append(p + " / " + s)
+                            else:
+                                usadas.append(fila[0])
+                    except Exception:
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
+        finally:
+            liberar_conexion(conn)
+        cats = cargar_categorias_gastos()
+        eliminadas = cargar_categorias_eliminadas()
+        cambios = 0
+        for texto in usadas:
+            principal, sub = _separar_categoria_usada(texto)
+            if not principal or not sub:
+                continue
+            if (principal, sub) in eliminadas or (principal, "*") in eliminadas:
+                continue
+            cats.setdefault(principal, [])
+            if sub not in cats[principal]:
+                cats[principal].append(sub)
+                cambios += 1
+        if cambios:
+            guardar_categorias_gastos(cats)
+            print("[Categorías de gastos] Migradas desde facturas:", cambios)
+        return cambios
+    except Exception as e:
+        print("[Categorías de gastos] migración desde facturas:", e)
+        return 0
+
+
 def abrir_gestion_categorias_gastos(parent=None, al_guardar=None):
     """Ventana "Gestionar Categorías de Gastos" (principales y subcategorías).
 
@@ -507,6 +727,10 @@ def abrir_gestion_categorias_gastos(parent=None, al_guardar=None):
     configuración. Si se indica "al_guardar", se ejecuta tras guardar y cerrar
     (para refrescar los combos del módulo que la abrió).
     """
+    try:
+        migrar_categorias_usadas()
+    except Exception:
+        pass
     cats = cargar_categorias_gastos()
     v = ctk.CTkToplevel(parent)
     v.title("Gestionar Categorías de Gastos")
@@ -591,6 +815,7 @@ def abrir_gestion_categorias_gastos(parent=None, al_guardar=None):
             nombre = nombre.strip()
             if nombre and nombre not in cats:
                 cats[nombre] = ["Varios"]
+                quitar_categoria_eliminada(nombre, "*")
                 cargar_tree()
                 _guardar_silencioso()
 
@@ -604,6 +829,7 @@ def abrir_gestion_categorias_gastos(parent=None, al_guardar=None):
             nombre = nombre.strip()
             if nombre and nombre not in cats.get(p, []):
                 cats.setdefault(p, []).append(nombre)
+                quitar_categoria_eliminada(p, nombre)
                 cargar_tree()
                 _guardar_silencioso()
 
@@ -620,6 +846,8 @@ def abrir_gestion_categorias_gastos(parent=None, al_guardar=None):
                     lista = cats.get(p, [])
                     if s in lista:
                         lista[lista.index(s)] = nuevo
+                    registrar_categoria_eliminada(p, s)
+                    quitar_categoria_eliminada(p, nuevo)
                     cargar_tree()
                     _guardar_silencioso()
         else:
@@ -627,7 +855,14 @@ def abrir_gestion_categorias_gastos(parent=None, al_guardar=None):
             if nuevo:
                 nuevo = nuevo.strip()
                 if nuevo and nuevo != p:
-                    cats[nuevo] = cats.pop(p, [])
+                    movidas = cats.pop(p, [])
+                    cats[nuevo] = movidas
+                    registrar_categoria_eliminada(p, "*")
+                    for _sub in movidas:
+                        registrar_categoria_eliminada(p, _sub)
+                    quitar_categoria_eliminada(nuevo, "*")
+                    for _sub in movidas:
+                        quitar_categoria_eliminada(nuevo, _sub)
                     cargar_tree()
                     _guardar_silencioso()
 
@@ -641,11 +876,16 @@ def abrir_gestion_categorias_gastos(parent=None, al_guardar=None):
                 lista = cats.get(p, [])
                 if s in lista:
                     lista.remove(s)
+                registrar_categoria_eliminada(p, s)
                 cargar_tree()
                 _guardar_silencioso()
         else:
             if messagebox.askyesno("Eliminar", f"¿Eliminar la principal '{p}' y todas sus categorías?", parent=v):
+                _subs_principales = list(cats.get(p, []) or [])
                 cats.pop(p, None)
+                registrar_categoria_eliminada(p, "*")
+                for _sub in _subs_principales:
+                    registrar_categoria_eliminada(p, _sub)
                 cargar_tree()
                 _guardar_silencioso()
 

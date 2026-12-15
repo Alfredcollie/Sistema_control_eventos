@@ -428,6 +428,7 @@ PROMPT = (
     '- "correlativo": número correlativo EXACTAMENTE como está impreso, sin agregar ceros (ej. "166").\n'
     '- "numero_documento": serie y correlativo juntos como están impresos (ej. "E001-166").\n'
     '- "fecha": fecha de EMISIÓN en DD/MM/AAAA. Si no se ve, "".\n'
+    '- "dias_credito": número de días de crédito (0 si es contado; 30, 60, 90, etc. si indica crédito). Si no se ve, 0.\n'
     '- "ruc_proveedor": los 11 dígitos del RUC del EMISOR (proveedor). Si no se ve, "".\n'
     '- "proveedor": razón social del EMISOR tal como está impresa. Si no se ve, "".\n'
     '- "ruc_cliente": los 11 dígitos del RUC del RECEPTOR o ADQUIRIENTE (la empresa compradora). Si no se ve, "".\n'
@@ -451,6 +452,8 @@ PROMPT = (
     "- Los montos van como número con punto decimal, sin símbolo de moneda ni comas de miles.\n"
     "- El N° de documento NO se completa con ceros: cópialo exactamente como está impreso.\n"
     "- La fecha debe ser la de EMISIÓN, no la de vencimiento ni la de pago.\n"
+    "- Si dice «Crédito a 30 días», «Plazo 30 días», «30 días» o similar, extrae 30 en \"dias_credito\"; "
+    "si dice «Contado» o no se ve, 0.\n"
     "- El RUC del proveedor es el del EMISOR (membrete, arriba); el del cliente es el del RECEPTOR.\n"
     "- Si el documento es una factura, el total incluye IGV. Si es boleta, el total es el importe "
     "cobrado. Si es recibo por honorarios, el total es el importe por honorarios ANTES de la "
@@ -473,6 +476,8 @@ PROMPT = (
     "- Si el documento muestra «Detracción» con un porcentaje (por ejemplo 10.00%) y un monto "
     "(por ejemplo S/ 377.60), extrae ese porcentaje en \"detraccion_porcentaje\" y el monto en "
     "\"detraccion\".\n"
+    "- Si dice «Operación sujeta a detracción» sin porcentaje, usa 12% y calcula el monto sobre el total. "
+    "La retención del 8% de un recibo por honorarios NO es detracción.\n"
     "- No confundas el número de resolución de autorización, el código de barras ni el N° de orden "
     "con el N° del comprobante."
 )
@@ -828,6 +833,7 @@ def normalizar_datos(crudo, texto_ocr=""):
         "tipo_documento": ("Nota de Crédito" if no_soportado else tipo_documento),
         "numero": numero,
         "fecha": _fecha(crudo.get("fecha")),
+        "dias_credito": int(_monto(crudo.get("dias_credito"))),
         "proveedor": proveedor,
         "ruc": ruc_proveedor,
         "cliente_nombre": cliente,
@@ -1070,7 +1076,7 @@ def leer_comprobante(ruta, config=None, max_paginas=3, cliente=None,
     errores = []
     modelos = _modelos(cfg)
     mejor = None  # (puntaje, modelo, datos, crudo, texto, segundos)
-    deadline = time.time() + 45.0
+    deadline = time.time() + 12.0
     abortar_por_clave = False
     fallos_sin_datos = 0
 

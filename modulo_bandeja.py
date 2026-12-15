@@ -33,6 +33,22 @@ SIN_EVENTO = "— Sin evento —"
 
 def _categorias_bd():
     lista = list(CATEGORIAS_BASE)
+    # 🗂️ Las mismas categorías que el gestor del Banco/Compras, no solo las
+    #     que ya aparecieron en facturas.
+    try:
+        from modulo_banco import cargar_categorias_gastos
+        for principal, subs in (cargar_categorias_gastos() or {}).items():
+            principal = str(principal).strip()
+            subcats = [str(s).strip() for s in (subs or []) if str(s).strip()]
+            if subcats:
+                for sub in subcats:
+                    cat = f"{principal} / {sub}"
+                    if cat not in lista:
+                        lista.append(cat)
+            elif principal and principal not in lista:
+                lista.append(principal)
+    except Exception:
+        pass
     conn = None
     try:
         from conexion import conectar_db, liberar_conexion
@@ -41,8 +57,14 @@ def _categorias_bd():
             with conn.cursor() as c:
                 c.execute("""SELECT DISTINCT categoria FROM facturas_recibidas
                              WHERE COALESCE(categoria,'') <> '' ORDER BY 1""")
+                try:
+                    from modulo_banco import cargar_categorias_eliminadas, categoria_gasto_eliminada
+                    _eliminadas = cargar_categorias_eliminadas()
+                except Exception:
+                    _eliminadas, categoria_gasto_eliminada = set(), (lambda _c, _e=None: False)
                 for (valor,) in c.fetchall():
-                    if valor and valor not in lista:
+                    if (valor and valor not in lista
+                            and not categoria_gasto_eliminada(valor, _eliminadas)):
                         lista.append(valor)
     except Exception:
         pass

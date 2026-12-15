@@ -608,6 +608,15 @@ def abrir_ventana(parent, usuario="", al_guardar=None):
     def _refrescar_tabla():
         tree.delete(*tree.get_children())
         filtro = cmb_periodo.get()
+        # 🧹 Al cambiar de periodo se limpian las selecciones que quedaron
+        #    ocultas de otro mes; así el total mostrado es el que se ve.
+        #    Para mezclar meses, use el filtro «Todos».
+        ids_validos = {r["id"] for r in estado["datos"]}
+        estado["seleccionados"] &= ids_validos
+        if filtro and filtro != "Todos":
+            ids_filtro = {r["id"] for r in estado["datos"]
+                          if r["periodo"] == filtro}
+            estado["seleccionados"] &= ids_filtro
         for r in estado["datos"]:
             if filtro and filtro != "Todos" and r["periodo"] != filtro:
                 continue
@@ -644,6 +653,7 @@ def abrir_ventana(parent, usuario="", al_guardar=None):
 
     def _cargar_archivo():
         ruta = filedialog.askopenfilename(
+            parent=v,
             title="Comprobante de depósito de detracción",
             filetypes=[("PDF o imagen", "*.pdf *.png *.jpg *.jpeg"), ("Todos", "*.*")])
         if ruta:

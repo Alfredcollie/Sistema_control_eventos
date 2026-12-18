@@ -100,6 +100,44 @@ def _a_numero(valor):
         return 0.0
 
 
+def _easter(year):
+    """Algoritmo de Computus (Meeus) para calcular el Domingo de Pascua."""
+    a = year % 19
+    b = year // 100
+    c = year % 100
+    d = b // 4
+    e = b % 4
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i = c // 4
+    k = c % 4
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month = (h + l - 7 * m + 114) // 31
+    day = ((h + l - 7 * m + 114) % 31) + 1
+    return date(year, month, day)
+
+
+def _feriados_fijos_peru(anio):
+    """Feriados oficiales de Perú (Ley 31822) + Semana Santa móvil."""
+    e = _easter(anio)
+    return {
+        date(anio, 1, 1): "Año Nuevo",
+        e - timedelta(days=3): "Jueves Santo",
+        e - timedelta(days=2): "Viernes Santo",
+        date(anio, 5, 1): "Día del Trabajo",
+        date(anio, 6, 29): "San Pedro y San Pablo",
+        date(anio, 7, 28): "Fiestas Patrias",
+        date(anio, 7, 29): "Fiestas Patrias",
+        date(anio, 8, 30): "Santa Rosa de Lima",
+        date(anio, 10, 8): "Combate de Angamos",
+        date(anio, 11, 1): "Todos los Santos",
+        date(anio, 12, 8): "Inmaculada Concepción",
+        date(anio, 12, 25): "Navidad",
+    }
+
+
 def _quinto_dia_habil_siguiente(fecha_factura):
     """5.° día hábil del mes siguiente a la fecha de la factura."""
     fec = _parse_fecha(fecha_factura)
@@ -112,8 +150,7 @@ def _quinto_dia_habil_siguiente(fecha_factura):
     dia = date(anio, mes, 1)
     feriados = set()
     try:
-        from calculo_cobranza import feriados_fijos_peru
-        feriados = set(feriados_fijos_peru(anio) or [])
+        feriados = set(_feriados_fijos_peru(anio) or [])
     except Exception:
         feriados = set()
     contados = 0

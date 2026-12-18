@@ -4330,8 +4330,8 @@ def _aviso_ocr_comprobante(parent):
             parent.configure(cursor="watch")
         except Exception:
             pass
-        ventana.title("Analizando OCR")
-        ventana.geometry("400x125")
+        ventana.title("⏳ OCR en proceso")
+        ventana.geometry("460x170")
         ventana.resizable(False, False)
         try:
             ventana.transient(parent)
@@ -4339,9 +4339,9 @@ def _aviso_ocr_comprobante(parent):
             ventana.grab_set()
         except Exception:
             pass
-        ctk.CTkLabel(ventana, text="⏳ Analizando el comprobante con OCR...",
-                     font=("Arial", 13, "bold"), text_color="#1f538d").pack(pady=(18, 4))
-        ctk.CTkLabel(ventana, text="Espere, no cierre la ventana.",
+        ctk.CTkLabel(ventana, text="⏳ OCR EN PROCESO",
+                     font=("Arial", 18, "bold"), text_color="#1f538d").pack(pady=(18, 2))
+        ctk.CTkLabel(ventana, text="Leyendo el comprobante, espere...",
                      font=("Arial", 10), text_color="gray").pack()
         lbl_tiempo = ctk.CTkLabel(ventana, text="⏱ 0 s",
                                   font=("Arial", 10, "bold"), text_color="#1f538d")
@@ -4358,6 +4358,16 @@ def _aviso_ocr_comprobante(parent):
             except Exception:
                 pass
         ventana.after(250, _tick)
+        # El letrero debe quedar SIEMPRE al frente mientras dure el OCR.
+        def _al_frente():
+            try:
+                if ventana.winfo_exists():
+                    ventana.lift()
+                    ventana.attributes("-topmost", True)
+                    ventana.after(600, _al_frente)
+            except Exception:
+                pass
+        ventana.after(400, _al_frente)
         try:
             ventana.lift()
             ventana.focus_force()

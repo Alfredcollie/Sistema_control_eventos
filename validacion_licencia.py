@@ -193,6 +193,25 @@ def candidatos_credenciales_licencia():
 
 def consultar_licencia_supabase(hwid):
     """Se conecta a Supabase y verifica el estado de TODAS las licencias asociadas a este HWID y Software"""
+    # App instalada / sesión normal: la consulta la hace la API; la contraseña
+    # de la base de licencias no viaja al cliente.
+    try:
+        import api_cliente
+        if api_cliente.hay_sesion():
+            try:
+                respuesta = api_cliente.verificar_licencia(hwid, SOFTWARE_ASIGNADO)
+                return bool(respuesta.get("valido")), str(respuesta.get("mensaje") or "")
+            except api_cliente.ErrorConexion:
+                return False, "Error: No hay conexión a Internet o el servidor de licencias no responde."
+            except api_cliente.ErrorAPI as e:
+                detalle = str(getattr(e, "detail", "") or e)
+                if getattr(e, "status_code", 0) == 401:
+                    detalle = "La sesión venció. Cierra la aplicación y vuelve a iniciar sesión."
+                return False, "Error al verificar la licencia:\n" + detalle
+    except ImportError:
+        pass
+
+    # Compatibilidad para desarrollo/pruebas locales desde el código fuente.
     pares = candidatos_credenciales_licencia()
     _log_licencia("HWID consultado=%r" % (hwid,))
     _log_licencia("candidatos=%d usuarios=%s" % (len(pares), [u for u, _p in pares]))

@@ -2754,13 +2754,12 @@ class ModuloBancoApp:
                     "conciliacion_ignorados", "transferencias_bancarias",
                     "pagos_comprobantes", "facturas_recibidas")
 
-    def _reparar_permisos_bd(self, compartir=True):
-        """Asegura que el usuario conectado pueda ESCRIBIR en las tablas del Banco.
+    def _reparar_permisos_bd(self, compartir=False):
+        """Verifica que el usuario conectado pueda ESCRIBIR en las tablas del Banco.
 
-        Devuelve el nombre del usuario si sigue SIN permiso ('' si está todo bien).
-        1) Intenta reparar el permiso del usuario actual (GRANT / cambiar dueño).
-        2) Si este equipo SÍ puede escribir, otorga los permisos a PUBLIC para que
-           otro equipo con OTRO usuario de base (típico en macOS) también pueda.
+        Devuelve el nombre del usuario si está SIN permiso ('' si está todo bien).
+        Ya NO modifica dueños ni concede permisos a PUBLIC: todos los equipos
+        entran con la sesión temporal de app_control_eventos.
         """
         conn = conectar_db(silencioso=True)
         if not conn:
@@ -2777,36 +2776,7 @@ class ModuloBancoApp:
                             sin_permiso.append(tabla)
                     except Exception:
                         conn.rollback()
-                if sin_permiso:
-                    for tabla in sin_permiso:
-                        for sql in ('GRANT ALL PRIVILEGES ON TABLE "%s" TO CURRENT_USER' % tabla,
-                                    'ALTER TABLE "%s" OWNER TO CURRENT_USER' % tabla):
-                            try:
-                                c.execute(sql)
-                                conn.commit()
-                            except Exception:
-                                conn.rollback()
-                    quedan = []
-                    for tabla in sin_permiso:
-                        try:
-                            c.execute("SELECT has_table_privilege(current_user, %s, 'INSERT')", (tabla,))
-                            if not bool((c.fetchone() or [False])[0]):
-                                quedan.append(tabla)
-                        except Exception:
-                            conn.rollback()
-                    if quedan:
-                        return usuario
-                # Este equipo escribe sin problema: se comparten los permisos para
-                # que el otro equipo (usuario de base distinto) también pueda guardar.
-                if compartir:
-                    try:
-                        for tabla in self.TABLAS_BANCO:
-                            c.execute('GRANT ALL PRIVILEGES ON TABLE "%s" TO PUBLIC' % tabla)
-                        c.execute("GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO PUBLIC")
-                        conn.commit()
-                    except Exception:
-                        conn.rollback()
-                return ""
+                return usuario if sin_permiso else ""
         except Exception:
             return ""
         finally:

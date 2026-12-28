@@ -69,7 +69,12 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-from conexion import conectar_db, registrar_auditoria, liberar_conexion
+from conexion import (
+    conectar_db, registrar_auditoria, liberar_conexion,
+    configurar_credenciales_temporales, limpiar_credenciales_temporales,
+)
+import api_cliente
+from seguridad_local import limpiar_credenciales_legadas
 from buffer_memoria import cache_sistema
 from app_paths import CONFIG_FILE, cargar_config_local, DATA_DIR, obtener_device_id
 from tareas_seguras import ejecutar_en_hilo
@@ -1515,7 +1520,7 @@ class ControlGeneralEventos:
         self.root.title("SISTEMA DE CONTROL GENERAL DE EVENTOS")
         aplicar_icono_ventana(self.root)
         self.root.protocol("WM_DELETE_WINDOW", self.confirmar_salida)
-        inicializar_seguridad_db()
+        limpiar_credenciales_legadas()
         self.usuario_activo = "No autenticado"
         self.rol_activo = "Ninguno"
         self.permisos_activos = {}
@@ -1724,9 +1729,24 @@ class ControlGeneralEventos:
         def verificar_credenciales():
             user = ent_user.get().strip().lower()
             clave = ent_pass.get().strip()
-            
-            conn = conectar_db(silencioso=True)
-            if not conn:
+
+            try:
+                sesion = api_cliente.login_escritorio(user, clave)
+            except api_cliente.ErrorAPI as e:
+                if e.status_code == 401:
+                    mensaje = "Usuario o contraseña incorrectos."
+                elif e.status_code == 403:
+                    mensaje = "Este usuario está desactivado.\nContacta al administrador."
+                elif e.status_code == 429:
+                    mensaje = "Demasiados intentos fallidos. Espera unos minutos antes de volver a intentarlo."
+                else:
+                    mensaje = e.detail or "No se pudo iniciar sesión."
+                self._aviso_login("error", "Acceso Denegado", mensaje)
+                if e.status_code == 401:
+                    ent_pass.delete(0, tk.END)
+                    ent_user.focus()
+                return
+            except api_cliente.ErrorConexion:
                 self._aviso_login(
                     "info",
                     "📡 MODO LECTURA OFFLINE ACTIVADO",
@@ -1741,36 +1761,54 @@ class ControlGeneralEventos:
                 self.v_login.destroy()
                 self.construir_dashboard_spa()
                 return
+            except Exception as e:
+                self._aviso_login("error", "Error Crítico", f"Ocurrió un problema en el sistema:\n{e}")
+                return
+
             try:
-                cursor = conn.cursor()
-                cursor.execute("SELECT rol, permisos, clave_hash, activo FROM usuarios WHERE usuario = %s", (user,))
-                resultado = cursor.fetchone()
-                if not resultado:
-                    self._aviso_login("error", "Acceso Denegado", "Usuario o contraseña incorrectos.")
-                    registrar_auditoria(user, "Seguridad", "Intento de inicio de sesión fallido (usuario no existe)")
-                    ent_pass.delete(0, tk.END); ent_user.focus()
-                    return
-                rol_db, permisos_str, clave_hash, activo = resultado
-                if not activo:
-                    self._aviso_login("error", "Acceso Denegado", "Este usuario está desactivado.\nContacta al administrador.")
-                    registrar_auditoria(user, "Seguridad", "Intento de inicio de sesión con usuario desactivado")
-                    return
-                if not clave_hash or not verify_password(clave, clave_hash):
-                    self._aviso_login("error", "Acceso Denegado", "Usuario o contraseña incorrectos.")
-                    registrar_auditoria(user, "Seguridad", "Intento de inicio de sesión fallido")
-                    ent_pass.delete(0, tk.END); ent_user.focus()
-                    return
-                self.usuario_activo = user
-                self.rol_activo = str(rol_db).strip()
-                try: self.permisos_activos = json.loads(permisos_str) if permisos_str else {}
-                except Exception: self.permisos_activos = {}
+                configurar_credenciales_temporales(sesion["db"])
+                prueba = conectar_db(silencioso=True)
+                if not prueba:
+                    raise RuntimeError("La API entregó la sesión, pero la base de datos no respondió.")
+                liberar_conexion(prueba)
+
+                # Las migraciones se hacen después del login, con el rol
+                # app_control_eventos (dueño de las tablas).
+                inicializar_seguridad_db()
+
+                try:
+                    from validacion_licencia import comprobar_acceso
+                except Exception:
+                    comprobar_acceso = None
+                if comprobar_acceso is not None:
+                    try:
+                        acceso_ok = comprobar_acceso()
+                    except Exception as e:
+                        print(f"[Licencia Error] {e}")
+                        acceso_ok = False
+                    if not acceso_ok:
+                        api_cliente.cerrar_sesion()
+                        limpiar_credenciales_temporales()
+                        try:
+                            self.root.destroy()
+                        except Exception:
+                            pass
+                        return
+
+                self.usuario_activo = str(sesion.get("usuario") or user)
+                self.rol_activo = str(sesion.get("rol") or "").strip()
+                try:
+                    self.permisos_activos = json.loads(sesion.get("permisos") or "{}")
+                except Exception:
+                    self.permisos_activos = {}
+
                 registrar_auditoria(self.usuario_activo, "Seguridad", "Inicio de sesión exitoso")
                 self.v_login.destroy()
                 self.construir_dashboard_spa()
             except Exception as e:
+                api_cliente.cerrar_sesion()
+                limpiar_credenciales_temporales()
                 self._aviso_login("error", "Error Crítico", f"Ocurrió un problema en el sistema:\n{e}")
-            finally:
-                liberar_conexion(conn)
 
         btn_entrar = ctk.CTkButton(frame_log, text="Ingresar al Sistema", width=200, height=35, font=("Arial", 12, "bold"), fg_color="#1f538d", hover_color="#163b65", command=verificar_credenciales)
         btn_entrar.pack(pady=5)
@@ -4973,13 +5011,6 @@ class ControlGeneralEventos:
 
 
 if __name__ == "__main__":
-    try:
-        from validacion_licencia import comprobar_acceso
-        if not comprobar_acceso():
-            sys.exit()
-    except ImportError:
-        pass
-
     root = ctk.CTk()
 
     # Scroll de rueda global: funciona sobre toda la ventana (y subventanas),

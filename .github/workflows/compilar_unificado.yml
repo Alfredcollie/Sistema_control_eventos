@@ -34,17 +34,6 @@ jobs:
     - name: Inyectar versiÃ³n del tag
       run: python injectar_version.py
 
-    - name: Inyectar credenciales y config (secretos)
-      run: python generar_config_build.py
-      env:
-        SUPABASE_DB_USER: ${{ secrets.SUPABASE_DB_USER }}
-        SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
-        SUPABASE_LIC_USER: ${{ secrets.SUPABASE_LIC_USER }}
-        SUPABASE_LIC_PASSWORD: ${{ secrets.SUPABASE_LIC_PASSWORD }}
-        NUBEFACT_URL: ${{ secrets.NUBEFACT_URL }}
-        NUBEFACT_TOKEN: ${{ secrets.NUBEFACT_TOKEN }}
-        GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-
     - name: Instalar dependencias
       run: |
         python -m pip install --upgrade pip
@@ -58,20 +47,10 @@ jobs:
         $RCLONE_BIN = (Get-ChildItem -Recurse -Filter rclone.exe | Select-Object -First 1).FullName
         Add-Content -Path $env:GITHUB_ENV -Value "RCLONE_BIN=$RCLONE_BIN"
 
-    - name: Crear config_local.json (secret o plantilla)
-      shell: pwsh
+    - name: Crear config_local.json saneado (sin claves)
       env:
         CONFIG_LOCAL_JSON: ${{ secrets.CONFIG_LOCAL_JSON }}
-      run: |
-        if (Test-Path "config_local.json") {
-          Write-Host "config_local.json ya existe (inyectado por generar_config_build.py)"
-        } elseif ($env:CONFIG_LOCAL_JSON -and $env:CONFIG_LOCAL_JSON.Length -gt 10) {
-          $env:CONFIG_LOCAL_JSON | Out-File -FilePath "config_local.json" -Encoding utf8
-        } elseif (Test-Path "config_local.ejemplo.json") {
-          Copy-Item "config_local.ejemplo.json" "config_local.json" -Force
-        } else {
-          "{}" | Out-File -FilePath "config_local.json" -Encoding utf8
-        }
+      run: python preparar_config_local_build.py
     - name: Prueba de compatibilidad (Windows/macOS)
       run: python prueba_compatibilidad.py
 
@@ -95,18 +74,8 @@ jobs:
         }
         & $iscc /DMyAppVersion=$v instalador_windows.iss
 
-    - name: Verificar credenciales dentro del build (Windows)
-      shell: pwsh
-      run: |
-        $ruta = Get-ChildItem -Recurse -Filter "config_local.json" "dist/Instalador-ControlEventos-Windows" | Select-Object -First 1
-        if (-not $ruta) { Write-Error "No se encontro config_local.json dentro del build"; exit 1 }
-        Write-Host ("Config encontrado en: " + $ruta.FullName)
-        $cfg = Get-Content $ruta.FullName -Raw | ConvertFrom-Json
-        if (-not [string]$cfg.supabase_lic_password -or -not [string]$cfg.supabase_lic_user) {
-          Write-Error "El build quedo SIN credenciales de licencia"
-          exit 1
-        }
-        Write-Host "Credenciales de licencia OK"
+    - name: Verificar que el build no lleve credenciales (Windows)
+      run: python verificar_build_sin_credenciales.py dist/Instalador-ControlEventos-Windows
 
     - name: Comprimir en ZIP (Windows)
       run: Compress-Archive -Path "dist/Instalador-ControlEventos-Windows" -DestinationPath "dist/Instalador-ControlEventos-Windows.zip" -Force
@@ -135,17 +104,6 @@ jobs:
     - name: Inyectar versiÃ³n del tag
       run: python injectar_version.py
 
-    - name: Inyectar credenciales y config (secretos)
-      run: python generar_config_build.py
-      env:
-        SUPABASE_DB_USER: ${{ secrets.SUPABASE_DB_USER }}
-        SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
-        SUPABASE_LIC_USER: ${{ secrets.SUPABASE_LIC_USER }}
-        SUPABASE_LIC_PASSWORD: ${{ secrets.SUPABASE_LIC_PASSWORD }}
-        NUBEFACT_URL: ${{ secrets.NUBEFACT_URL }}
-        NUBEFACT_TOKEN: ${{ secrets.NUBEFACT_TOKEN }}
-        GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-
     - name: Instalar dependencias
       run: |
         python -m pip install --upgrade pip
@@ -166,19 +124,10 @@ jobs:
         chmod +x "$RCLONE_BIN"
         echo "RCLONE_BIN=$RCLONE_BIN" >> "$GITHUB_ENV"
 
-    - name: Crear config_local.json (secret o plantilla)
+    - name: Crear config_local.json saneado (sin claves)
       env:
         CONFIG_LOCAL_JSON: ${{ secrets.CONFIG_LOCAL_JSON }}
-      run: |
-        if [ -f config_local.json ]; then
-          echo "config_local.json ya existe (inyectado por generar_config_build.py)"
-        elif [ -n "$CONFIG_LOCAL_JSON" ]; then
-          printf '%s' "$CONFIG_LOCAL_JSON" > config_local.json
-        elif [ -f config_local.ejemplo.json ]; then
-          cp config_local.ejemplo.json config_local.json
-        else
-          echo "{}" > config_local.json
-        fi
+      run: python preparar_config_local_build.py
     - name: Prueba de compatibilidad (Windows/macOS)
       run: python prueba_compatibilidad.py
 
@@ -205,17 +154,8 @@ jobs:
           echo "config_local.json copiado junto al ejecutable"
         fi
 
-    - name: Verificar credenciales dentro del build (macOS)
-      run: |
-        RUTA=$(find "dist/ControlEventos.app" -name config_local.json | head -1)
-        if [ -z "$RUTA" ]; then echo "No se encontro config_local.json dentro del .app"; exit 1; fi
-        echo "Config encontrado en: $RUTA"
-        USR=$(python -c "import json,sys;print(json.load(open(sys.argv[1])).get('supabase_lic_user',''))" "$RUTA")
-        CLAVE=$(python -c "import json,sys;print(json.load(open(sys.argv[1])).get('supabase_lic_password',''))" "$RUTA")
-        if [ -z "$USR" ] || [ -z "$CLAVE" ]; then
-          echo "El .app quedo SIN credenciales de licencia"; exit 1
-        fi
-        echo "Credenciales de licencia OK"
+    - name: Verificar que el build no lleve credenciales (macOS)
+      run: python verificar_build_sin_credenciales.py dist/ControlEventos.app
 
     - name: Comprimir en ZIP (macOS)
       run: |

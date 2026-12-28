@@ -124,57 +124,76 @@ def enviar_factura_sunat(datos_factura):
     proveedor = cfg.get("proveedor_fe", "Nubefact")
     url_api = cfg.get("url_api_fe", "").strip()
     token_api = cfg.get("token_api_fe", "").strip()
+    usar_api = False
+    api_cliente = None
+    try:
+        import api_cliente as _api_cliente
+        api_cliente = _api_cliente
+        usar_api = bool(api_cliente.hay_sesion())
+    except Exception:
+        api_cliente = None
 
-    if not url_api or not token_api:
+    if not usar_api and (not url_api or not token_api):
         return False, "⚠️ No ha configurado la Ruta API o el Token en los Ajustes del Sistema.", "", ""
 
     payload = construir_payload_nubefact(datos_factura)
-    auth_header = f"Bearer {token_api}"
-
-    json_data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(url_api, data=json_data, method="POST")
-    req.add_header("Content-Type", "application/json")
-    req.add_header("Authorization", auth_header)
 
     try:
-        with urllib.request.urlopen(req, timeout=15) as response:
-            res_body = response.read().decode("utf-8")
-            res_json = json.loads(res_body)
-            
-            if "errors" in res_json and res_json["errors"]:
-                return False, f"Error devuelto por {proveedor}: {res_json['errors']}", "", ""
-            
-            pdf_link = res_json.get("enlace_del_pdf", res_json.get("pdf", res_json.get("urlPdf", "")))
-            xml_link = res_json.get("enlace_del_xml", res_json.get("xml", res_json.get("urlXml", "")))
-            sunat_description = res_json.get("sunat_description") or "Comprobante procesado exitosamente por SUNAT."
+        if usar_api:
+            resultado = api_cliente.enviar_nubefact(payload)
+            if not resultado.get("ok"):
+                error_api = str(resultado.get("error") or "")
+                try:
+                    err_json = json.loads(error_api)
+                    err_msg = err_json.get("errors", err_json.get("message", error_api))
+                except Exception:
+                    err_msg = error_api or "Nubefact devolvió un error."
+                return False, f"Error HTTP {resultado.get('status', 0)} en {proveedor}:\n{err_msg}", "", ""
+            res_json = resultado.get("data") or {}
+        else:
+            auth_header = f"Bearer {token_api}"
+            json_data = json.dumps(payload).encode("utf-8")
+            req = urllib.request.Request(url_api, data=json_data, method="POST")
+            req.add_header("Content-Type", "application/json")
+            req.add_header("Authorization", auth_header)
+            with urllib.request.urlopen(req, timeout=15) as response:
+                res_body = response.read().decode("utf-8")
+                res_json = json.loads(res_body)
 
-            tipo_emision = datos_factura.get("tipo_emision", "factura")
-            id_factura = datos_factura.get("id_factura_bd")
-            
-            if id_factura:
-                conn = conectar_db()
-                if conn:
-                    try:
-                        cursor = conn.cursor()
-                        if tipo_emision == "nota_credito":
-                            # 🚀 GUARDAMOS EL ENLACE DEL PDF DE LA NOTA DE CRÉDITO
-                            cursor.execute("UPDATE facturas_emitidas SET estado_sunat = %s, enlace_pdf_nc = %s WHERE id = %s", 
-                                           ("❌ Anulada (Nota de Crédito Emitida)", pdf_link, id_factura))
-                            cursor.execute("DELETE FROM pagos_clientes WHERE id_factura = %s", (id_factura,))
-                        else:
-                            cursor.execute("UPDATE facturas_emitidas SET estado_sunat = %s, enlace_pdf_sunat = %s, enlace_xml_sunat = %s WHERE id = %s", 
-                                           (sunat_description, pdf_link, xml_link, id_factura))
-                        conn.commit()
-                    except Exception: pass
-                    finally: liberar_conexion(conn)
+        if "errors" in res_json and res_json["errors"]:
+            return False, f"Error devuelto por {proveedor}: {res_json['errors']}", "", ""
 
-            res_resumen = (
-                f"✅ ENVIADO EXITOSAMENTE A TRAVÉS DE {proveedor.upper()}\n\n"
-                f"• Mensaje del Servidor: {sunat_description}\n"
-                f"• PDF Oficial: {pdf_link}\n"
-                f"• XML: {xml_link}\n"
-            )
-            return True, res_resumen, pdf_link, ""
+        pdf_link = res_json.get("enlace_del_pdf", res_json.get("pdf", res_json.get("urlPdf", "")))
+        xml_link = res_json.get("enlace_del_xml", res_json.get("xml", res_json.get("urlXml", "")))
+        sunat_description = res_json.get("sunat_description") or "Comprobante procesado exitosamente por SUNAT."
+
+        tipo_emision = datos_factura.get("tipo_emision", "factura")
+        id_factura = datos_factura.get("id_factura_bd")
+            
+        if id_factura:
+            conn = conectar_db()
+            if conn:
+                try:
+                    cursor = conn.cursor()
+                    if tipo_emision == "nota_credito":
+                        # 🚀 GUARDAMOS EL ENLACE DEL PDF DE LA NOTA DE CRÉDITO
+                        cursor.execute("UPDATE facturas_emitidas SET estado_sunat = %s, enlace_pdf_nc = %s WHERE id = %s", 
+                                       ("❌ Anulada (Nota de Crédito Emitida)", pdf_link, id_factura))
+                        cursor.execute("DELETE FROM pagos_clientes WHERE id_factura = %s", (id_factura,))
+                    else:
+                        cursor.execute("UPDATE facturas_emitidas SET estado_sunat = %s, enlace_pdf_sunat = %s, enlace_xml_sunat = %s WHERE id = %s", 
+                                       (sunat_description, pdf_link, xml_link, id_factura))
+                    conn.commit()
+                except Exception: pass
+                finally: liberar_conexion(conn)
+
+        res_resumen = (
+            f"✅ ENVIADO EXITOSAMENTE A TRAVÉS DE {proveedor.upper()}\n\n"
+            f"• Mensaje del Servidor: {sunat_description}\n"
+            f"• PDF Oficial: {pdf_link}\n"
+            f"• XML: {xml_link}\n"
+        )
+        return True, res_resumen, pdf_link, ""
 
     except urllib.error.HTTPError as e:
         try:

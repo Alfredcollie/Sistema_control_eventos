@@ -8,10 +8,12 @@ CONEXION.PY (v3 SEGURA + OPTIMIZADA + BLINDADA MAC)
 import logging
 import psycopg2
 from psycopg2 import pool
+from psycopg2 import sql
 import threading
 from datetime import datetime
 import sys
 import os
+import re
 
 # keyring es opcional: si no está instalado, se usan las variables de entorno.
 try:
@@ -51,6 +53,8 @@ except Exception:
 
 # Variable global para el Pool de conexiones
 _connection_pool = None
+_credenciales_temporales = None
+_rol_sesion = ""
 
 
 def leer_credenciales():
@@ -58,6 +62,14 @@ def leer_credenciales():
     1) llavero del sistema (keyring) -> 2) variables de entorno -> 3) config empaquetado.
     No se hardcodea usuario ni contraseña.
     """
+    if _credenciales_temporales is not None:
+        return dict(_credenciales_temporales)
+
+    # La app instalada ya no lleva credenciales: solo puede usar la sesión
+    # temporal emitida por la API después del login.
+    if getattr(sys, "frozen", False) and os.environ.get("EVENTOS_PERMITIR_CREDENCIALES_LOCALES") != "1":
+        return {"host": "", "port": "", "dbname": "", "user": "", "password": ""}
+
     # Base: config_local.json empaquetado (defaults del build)
     config = {}
     if cargar_config_local is not None:
@@ -106,11 +118,48 @@ def leer_credenciales():
 
     return {
         "host": host or DB_HOST_DEFAULT,
-        "port": port,
+        "port": port or DB_PORT_DEFAULT,
         "dbname": dbname,
         "user": user,
         "password": password,
     }
+
+
+def configurar_credenciales_temporales(credenciales):
+    """Instala en memoria la credencial temporal devuelta por la API."""
+    global _credenciales_temporales, _rol_sesion, _connection_pool
+    datos = dict(credenciales or {})
+    if not all(str(datos.get(k) or "").strip() for k in ("host", "port", "dbname", "user", "password")):
+        raise ValueError("La API no devolvió credenciales temporales completas.")
+    rol = str(datos.get("role") or "app_control_eventos").strip()
+    if not re.fullmatch(r"[a-z_][a-z0-9_]{0,55}", rol):
+        raise ValueError("El rol temporal devuelto por la API no es válido.")
+    if _connection_pool is not None:
+        try:
+            _connection_pool.closeall()
+        except Exception:
+            pass
+    _connection_pool = None
+    _credenciales_temporales = {
+        "host": str(datos["host"]).strip(),
+        "port": str(datos["port"]).strip(),
+        "dbname": str(datos["dbname"]).strip(),
+        "user": str(datos["user"]).strip(),
+        "password": str(datos["password"]),
+    }
+    _rol_sesion = rol
+
+
+def limpiar_credenciales_temporales():
+    global _connection_pool, _credenciales_temporales, _rol_sesion
+    if _connection_pool is not None:
+        try:
+            _connection_pool.closeall()
+        except Exception:
+            pass
+    _connection_pool = None
+    _credenciales_temporales = None
+    _rol_sesion = ""
 
 
 def inicializar_pool(silencioso=False):
@@ -153,7 +202,20 @@ def conectar_db(silencioso=False):
         
     try:
         if _connection_pool:
-            return _connection_pool.getconn()
+            conn = _connection_pool.getconn()
+            if conn is not None and _rol_sesion:
+                try:
+                    with conn.cursor() as cur:
+                        cur.execute(sql.SQL("SET ROLE {}").format(sql.Identifier(_rol_sesion)))
+                    conn.commit()
+                except Exception as e:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                    if not silencioso:
+                        logging.error(f"No se pudo activar el rol temporal de la sesión: {e}")
+            return conn
     except Exception as e:
         if not silencioso:
             logging.error(f"Error al obtener conexión del pool: {e}")

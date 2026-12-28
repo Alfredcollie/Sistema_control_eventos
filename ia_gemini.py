@@ -20,6 +20,7 @@ Compatible con Windows y macOS (Intel y Apple Silicon).
 """
 from __future__ import annotations
 
+import base64
 import io
 import json
 import os
@@ -38,6 +39,7 @@ MODELOS_RESPALDO = (
 )
 SERVICIO_LLAVERO = "ControlEventos"
 CLAVE_LLAVERO = "GEMINI_API_KEY"
+_CLAVE_SESION_API = "__SESION_SEGURA_API_EVENTOS__"
 
 # Resultado de la última lectura (para diagnóstico desde la interfaz)
 ULTIMO_ERROR = ""
@@ -98,8 +100,18 @@ def _clave_del_llavero():
         return ""
 
 
+def _sesion_api_activa():
+    try:
+        import api_cliente
+        return bool(api_cliente.hay_sesion())
+    except Exception:
+        return False
+
+
 def obtener_clave(config=None):
     """Devuelve (clave, origen). Clave vacía si no está configurada."""
+    if _sesion_api_activa():
+        return _CLAVE_SESION_API, "API de Eventos (sesión segura)"
     clave = str(os.environ.get("GEMINI_API_KEY", "") or "").strip()
     if clave:
         return clave, "variable de entorno GEMINI_API_KEY"
@@ -135,6 +147,8 @@ def guardar_clave_en_llavero(clave):
 def clave_enmascarada(clave=None, config=None):
     """Clave para mostrar en pantalla sin revelarla completa."""
     valor = str(clave if clave is not None else obtener_clave(config)[0] or "")
+    if valor == _CLAVE_SESION_API:
+        return "Administrada por la API de Eventos"
     if not valor:
         return "(sin configurar)"
     if len(valor) <= 12:
@@ -145,6 +159,8 @@ def clave_enmascarada(clave=None, config=None):
 def clave_valida(clave):
     """Validación superficial del formato (la definitiva la da Google)."""
     texto = str(clave or "").strip()
+    if texto == _CLAVE_SESION_API:
+        return True
     if len(texto) < 24:
         return False
     if not re.match(r"^[A-Za-z0-9._\-]+$", texto):
@@ -160,6 +176,84 @@ def clave_valida(clave):
 _CLIENTES = {}
 
 
+def _serializar_contenido(contents):
+    """Convierte los tipos del SDK de Google al formato JSON de nuestra API."""
+    piezas = []
+    iterable = contents if isinstance(contents, (list, tuple)) else [contents]
+    for item in iterable:
+        if isinstance(item, str):
+            piezas.append({"tipo": "texto", "texto": item})
+            continue
+        texto = getattr(item, "text", None)
+        if texto:
+            piezas.append({"tipo": "texto", "texto": str(texto)})
+        inline = getattr(item, "inline_data", None)
+        if inline is not None:
+            datos = getattr(inline, "data", None)
+            mime = getattr(inline, "mime_type", None) or "image/jpeg"
+            if isinstance(datos, str):
+                datos_b64 = datos
+            elif isinstance(datos, (bytes, bytearray)):
+                datos_b64 = base64.b64encode(bytes(datos)).decode("ascii")
+            else:
+                datos_b64 = ""
+            if datos_b64:
+                piezas.append({"tipo": "imagen", "mime_type": str(mime), "data_base64": datos_b64})
+            continue
+        if isinstance(item, dict) and "texto" in item:
+            piezas.append({"tipo": "texto", "texto": str(item.get("texto") or "")})
+    return piezas
+
+
+def _serializar_configuracion(configuracion):
+    if configuracion is None:
+        return {}
+    if isinstance(configuracion, dict):
+        return dict(configuracion)
+    try:
+        return configuracion.model_dump(mode="json", exclude_none=True)
+    except Exception:
+        try:
+            return configuracion.model_dump(exclude_none=True)
+        except Exception:
+            return {}
+
+
+class _RespuestaGeminiRemota:
+    def __init__(self, texto):
+        self.text = str(texto or "")
+
+
+class _ModelosGeminiRemotos:
+    def __init__(self, cliente):
+        self._cliente = cliente
+
+    def generate_content(self, model=None, contents=None, config=None, **kwargs):
+        if kwargs:
+            raise RuntimeError("Argumento de Gemini no soportado por la sesión segura: " + ", ".join(kwargs))
+        import api_cliente
+        piezas = _serializar_contenido(contents)
+        if not piezas:
+            raise RuntimeError("La solicitud de IA no contiene texto ni imágenes.")
+        tiempo = max(5.0, min(120.0, float(self._cliente.timeout_ms) / 1000.0))
+        texto = api_cliente.generar_gemini(
+            modelo=str(model or ""),
+            contenidos=piezas,
+            configuracion=_serializar_configuracion(config),
+            timeout=tiempo,
+        )
+        return _RespuestaGeminiRemota(texto)
+
+    def list(self):
+        return []
+
+
+class _ClienteGeminiRemoto:
+    def __init__(self, timeout_ms=25000):
+        self.timeout_ms = int(timeout_ms)
+        self.models = _ModelosGeminiRemotos(self)
+
+
 def crear_cliente(clave, timeout_ms=25000):
     """Cliente de Google Gemini con timeout acotado (cacheado).
 
@@ -170,6 +264,10 @@ def crear_cliente(clave, timeout_ms=25000):
     llave = (str(clave), int(timeout_ms))
     cliente = _CLIENTES.get(llave)
     if cliente is not None:
+        return cliente
+    if str(clave) == _CLAVE_SESION_API:
+        cliente = _ClienteGeminiRemoto(timeout_ms)
+        _CLIENTES[llave] = cliente
         return cliente
     from google import genai
     from google.genai import types

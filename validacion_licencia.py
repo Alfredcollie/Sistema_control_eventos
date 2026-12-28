@@ -146,22 +146,6 @@ def _log_licencia(mensaje):
         pass
 
 
-def _credenciales_respaldo():
-    """Par de respaldo EMBEBIDO (solo lectura de licencias).
-
-    Se usa si el .app/.exe no trae config_local.json o el llavero tiene una
-    clave vieja: así la app nunca se queda sin poder consultar la licencia.
-    Va en base64, no en texto plano, para que no se lea a simple vista.
-    """
-    try:
-        import base64 as _b64
-        usuario = _b64.b64decode(b"cG9zdGdyZXMubnFqZnB0bXVwbnJrbWd2bmJ5bHk=").decode()
-        clave = _b64.b64decode(b"STJOOXhWNjZQeVk3azVuMQ==").decode()
-        return usuario, clave
-    except Exception:
-        return "", ""
-
-
 def candidatos_credenciales_licencia():
     """Pares (usuario, contraseña) a probar, en orden.
 
@@ -197,11 +181,6 @@ def candidatos_credenciales_licencia():
     p = os.environ.get("SUPABASE_LIC_PASSWORD")
     if u and p:
         pares.append((u, p))
-
-    # 4) respaldo embebido: por si el equipo no tiene config_local.json
-    u_r, p_r = _credenciales_respaldo()
-    if u_r and p_r:
-        pares.append((u_r, p_r))
 
     # sin repetidos, conservando el orden
     vistos, salida = set(), []

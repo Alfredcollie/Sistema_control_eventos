@@ -47,7 +47,11 @@ GitHub → Actions que no apareció una ejecución de compilación nueva.
 
 - `push` a `main`/`master`: **no compila**.
 - Tag `v*`: compila y publica un Release.
-- `workflow_dispatch` manual: opcionalmente con `tag_name` para publicar Release.
+- `workflow_dispatch` manual: permite elegir `plataforma` (`ambos`,
+  `solo_windows` o `solo_mac`). Opcionalmente con `tag_name` para publicar
+  Release; los builds "solo" no publican Release.
+- El job de macOS usa `macos-15` (ARM64) para no depender del alias móvil
+  `macos-latest`, que actualmente apunta a macOS 26.
 - Un push de fuente en `main` solo actualiza el repositorio; no modifica la API
   de Render ni los instaladores ya distribuidos.
 

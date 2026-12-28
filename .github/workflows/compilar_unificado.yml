@@ -4,14 +4,24 @@ on:
   # 🏷️ Se compila SOLO al subir una etiqueta de versión (V1.5.7) o a mano.
   #    El push normal a la rama ya no compila: así cada release hace UNA sola
   #    compilación (antes se hacían dos y competían por la misma máquina Mac).
+  #    Manualmente se puede elegir ambos, solo Windows o solo macOS.
   push:
     tags: [ "v*", "V*" ]
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Tag del release (ej. v1.5.5). DÃ©jalo vacÃ­o si el push ya es un tag.'
+        description: 'Tag del release (ej. v1.5.5). Dejalo vacio si el push ya es un tag.'
         required: false
         default: ''
+      plataforma:
+        description: 'Que compilar. Los builds "solo" no publican Release.'
+        required: true
+        type: choice
+        default: ambos
+        options:
+          - ambos
+          - solo_windows
+          - solo_mac
 
 permissions:
   contents: write
@@ -21,6 +31,7 @@ jobs:
   # ===================== WINDOWS =====================
   build-windows:
     runs-on: windows-latest
+    if: github.event_name != 'workflow_dispatch' || github.event.inputs.plataforma == 'ambos' || github.event.inputs.plataforma == 'solo_windows'
 
     steps:
     - name: Clonar el repositorio
@@ -90,7 +101,10 @@ jobs:
 
   # ===================== macOS =====================
   build-mac:
-    runs-on: macos-latest
+    # macOS 15 ARM64: evita depender del alias movil "macos-latest" (macOS 26)
+    # y conserva la salida para Apple Silicon.
+    runs-on: macos-15
+    if: github.event_name != 'workflow_dispatch' || github.event.inputs.plataforma == 'ambos' || github.event.inputs.plataforma == 'solo_mac'
 
     steps:
     - name: Clonar el repositorio
@@ -182,7 +196,7 @@ jobs:
   release:
     needs: [build-windows, build-mac]
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && github.event.inputs.tag_name != '')
+    if: (startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && github.event.inputs.tag_name != '')) && (github.event_name != 'workflow_dispatch' || github.event.inputs.plataforma == 'ambos')
 
     steps:
     - name: Clonar repositorio (contexto para gh)

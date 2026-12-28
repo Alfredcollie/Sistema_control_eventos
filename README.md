@@ -72,3 +72,16 @@ Los instaladores antiguos llevaban credenciales embebidas. Hay que generar un
 **build nuevo** e instalarlo. Las contraseñas antiguas de la base y el login del
 rol antiguo ya fueron revocados. Las preferencias del usuario se conservan;
 `seguridad_local.py` elimina al actualizar los campos de credenciales antiguos.
+
+## 6. Publicar un Release existente sin recompilar
+
+Usa **Actions → Publicar release existente (solo Release) → Run workflow**.
+Necesita tres datos obligatorios:
+
+- `tag_name`: por ejemplo `V1.5.8`; debe ser la misma versión con la que se
+  construyeron los artifacts.
+- `run_id_windows`: ID de la ejecución que tiene el artifact `windows`.
+- `run_id_mac`: ID de la ejecución que tiene el artifact `mac`.
+
+Los dos IDs pueden ser distintos. El flujo descarga ambos artifacts y publica
+o actualiza el Release del tag indicado, sin compilar de nuevo.

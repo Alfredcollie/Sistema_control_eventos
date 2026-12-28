@@ -1,19 +1,23 @@
 name: Publicar release existente (solo Release)
 
 # Publica un release SIN volver a compilar.
-# Usa los artifacts de un run anterior (build-windows + build-mac).
+# Puede usar artifacts de dos ejecuciones distintas (una de Windows y otra de Mac).
 
 on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Versión/tag a publicar (ej. v1.5.6)'
+        description: 'Versión/tag a publicar (ej. V1.5.8). Debe coincidir con la versión de los artifacts.'
         required: true
-      run_id:
-        description: 'ID del run que contiene los artifacts'
+      run_id_windows:
+        description: 'ID del run que contiene el artifact windows'
+        required: true
+      run_id_mac:
+        description: 'ID del run que contiene el artifact mac'
         required: true
 
 permissions:
+  actions: read
   contents: write
 
 jobs:
@@ -24,14 +28,14 @@ jobs:
       env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         GH_REPO: ${{ github.repository }}
-        RUN_ID: ${{ github.event.inputs.run_id }}
+        RUN_ID: ${{ github.event.inputs.run_id_windows }}
       run: gh run download "$RUN_ID" -n windows -D release-assets
 
     - name: Descargar artifact macOS
       env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         GH_REPO: ${{ github.repository }}
-        RUN_ID: ${{ github.event.inputs.run_id }}
+        RUN_ID: ${{ github.event.inputs.run_id_mac }}
       run: gh run download "$RUN_ID" -n mac -D release-assets
 
     - name: Ver archivos a publicar

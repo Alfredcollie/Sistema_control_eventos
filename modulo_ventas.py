@@ -1809,7 +1809,7 @@ class FacturasEmitidasTab:
 
         try:
             clave = (os.environ.get("GEMINI_API_KEY", "").strip()
-                     or "AQ.Ab8RN6LTyHmVNUALwk6Wk7b2EMSzbZrVXVjgA")
+                     or "")
             cliente = genai.Client(api_key=clave)
         except Exception:
             return None

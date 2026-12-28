@@ -1,66 +1,70 @@
 # Control de Eventos — Empaquetado y despliegue (CI/CD)
 
-Compila la app de escritorio (Windows y macOS) con **GitHub Actions** e inyecta
-la configuración y las credenciales mediante **GitHub Secrets**.
+## 1. Publicar cambios de código SIN compilar
 
-## 1. Subir el proyecto a GitHub (primera vez)
-
-El proyecto todavía no es un repositorio Git. Para activar el CI:
-
-```bash
-git init
-git add .
-git commit -m "Primer commit"
-```
-
-Luego crea un repositorio **vacío** en GitHub (sin README, sin .gitignore, para no conflictuar) y:
+El workflow `.github/workflows/compilar_unificado.yml` **solo** se ejecuta al
+subir un tag `v*`/`V*` o al lanzarlo a mano (`workflow_dispatch`). Un `push`
+normal a `main` no compila nada.
 
 ```bash
-git branch -M main
-git remote add origin https://github.com/TU_USUARIO/TU_REPO.git
-git push -u origin main
+git add -A
+git commit -m "Seguridad: descripción del cambio"
+git push origin main
 ```
 
-## 2. Configurar los secretos del repositorio
+También se puede usar el script local sin pedir versión, tag ni compilación:
 
-En GitHub → **Settings → Secrets and variables → Actions → New repository secret**, crea estos secretos:
+```bash
+python subir_github.py --no-compilar --no-release --mensaje "Seguridad: descripción"
+```
 
-| Secreto | Contenido |
-|---|---|
-| `SUPABASE_DB_USER` | Usuario del rol de la app principal, formato `rol.<project_ref>` |
-| `SUPABASE_DB_PASSWORD` | Contraseña del rol `app_control_eventos` |
-| `SUPABASE_LIC_USER` | Usuario del rol de solo-lectura de licencias, formato `rol.<project_ref>` |
-| `SUPABASE_LIC_PASSWORD` | Contraseña del rol `app_licencias_lectura` |
-| `NUBEFACT_URL` | URL de la API de Nubefact (facturación electrónica) |
-| `NUBEFACT_TOKEN` | Token de la API de Nubefact |
+No crees ni subas un tag `v*` si no quieres compilar. Antes de cerrar, revisa en
+GitHub → Actions que no apareció una ejecución de compilación nueva.
 
-> No pongas los valores reales en este archivo ni en el código: van **solo** en los secretos.
+## 2. Compilación y secretos
 
-## 3. Cómo funciona el build
+- La app instalada ya **no recibe contraseñas** de Supabase, licencias, Gemini
+  ni Nubefact. Inicia sesión contra la API segura; la API le entrega un rol de
+  PostgreSQL temporal (12 h) que solo existe en memoria.
+- La API guarda esas credenciales en las variables de entorno de Render. Las
+  variables necesarias son, entre otras: `EVENTOS_DB_HOST`, `EVENTOS_DB_PORT`,
+  `EVENTOS_DB_NAME`, `EVENTOS_DB_USER`, `EVENTOS_DB_PASSWORD`,
+  `NUBEFACT_URL`, `NUBEFACT_TOKEN`, `GEMINI_API_KEY` y
+  `SUPABASE_LIC_DB_PASSWORD`. No deben copiarse al repositorio ni a archivos del
+  cliente.
+- El paso de build `preparar_config_local_build.py` parte de `CONFIG_LOCAL_JSON`
+  (o de `config_local.ejemplo.json`), conserva solo preferencias no sensibles y
+  elimina cualquier campo de contraseña, token o clave.
+- Antes de subir artifacts, `verificar_build_sin_credenciales.py` falla si
+  encuentra `config_db.json`, `config_licencia.json` o campos sensibles dentro
+  de `config_local.json`.
+- El antiguo `generar_config_build.py` se conserva solo por compatibilidad y
+  ahora llama al saneador; ya no inyecta secretos.
+- GitHub ya no necesita `SUPABASE_DB_*`, `SUPABASE_LIC_*`, `NUBEFACT_*` ni
+  `GEMINI_API_KEY` para construir Eventos.
 
-1. Al hacer push (rama `main`/`master` o un tag `v*`), corre el workflow `.github/workflows/compilar_unificado.yml`.
-2. El paso `generar_config_build.py` lee los secretos y los escribe en `config_local.json`.
-3. PyInstaller empaqueta la app **con** ese `config_local.json` (config + credenciales) dentro.
-4. Genera el `.exe` (Windows) y el `.app`/`.dmg` (macOS), y publica un **Release** en los tags.
+## 3. Disparadores del workflow
 
-## 4. Prioridad de credenciales en la app
+- `push` a `main`/`master`: **no compila**.
+- Tag `v*`: compila y publica un Release.
+- `workflow_dispatch` manual: opcionalmente con `tag_name` para publicar Release.
+- Un push de fuente en `main` solo actualiza el repositorio; no modifica la API
+  de Render ni los instaladores ya distribuidos.
 
-La app resuelve las credenciales en este orden (el primero que exista gana):
+## 4. Qué hace la API de Eventos
 
-1. Llavero del sistema (`keyring`).
-2. Variables de entorno (`SUPABASE_DB_USER`, etc.).
-3. `config_local.json` empaquetado (lo que inyecta el CI).
+- `POST /eventos/escritorio/login/`: valida el usuario con bcrypt, limita
+  intentos y crea un rol `eventos_ses_*` con vencimiento. La contraseña real de
+  la base ya no viaja al equipo.
+- `POST /eventos/escritorio/licencia/verificar/`: consulta la licencia desde el
+  servidor.
+- `POST /eventos/escritorio/ia/generar/`: intermediario de Gemini.
+- `POST /eventos/escritorio/nubefact/emitir/`: reenvía el comprobante a Nubefact
+  usando el token del servidor.
 
-En desarrollo local, `%APPDATA%\BlackCube\configuracion.json` (o su equivalente en macOS) sobreescribe los valores por defecto.
+## 5. Actualización en equipos que ya tenían Eventos
 
-## 5. Notas de seguridad
-
-- Las credenciales de BD **viajan dentro del binario**: cualquier persona con el `.exe`/`.app` puede extraerlas. Es aceptable para distribución controlada, pero para máxima seguridad la app debería hablar con un **backend/API** en vez de conectarse directo a la base.
-- Rota las contraseñas de los roles periódicamente y actualiza los secretos.
-- No subas al repo los archivos `crear_roles_app.sql` ni `corregir_rls_licencias.sql` (ya están en `.gitignore`).
-
-## 6. Disparadores del workflow
-
-- `push` a `main`/`master` → compila (sin release).
-- `push` de tag `v*` → compila y publica Release.
-- `workflow_dispatch` (manual) → opcionalmente indicar un `tag_name` para publicar Release.
+Los instaladores antiguos llevaban credenciales embebidas. Hay que generar un
+**build nuevo** e instalarlo. Las contraseñas antiguas de la base y el login del
+rol antiguo ya fueron revocados. Las preferencias del usuario se conservan;
+`seguridad_local.py` elimina al actualizar los campos de credenciales antiguos.

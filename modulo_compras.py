@@ -34,6 +34,7 @@ from decimal import Decimal, ROUND_HALF_UP
 
 # 🚀 IMPORTAMOS NUESTRAS NUEVAS HERRAMIENTAS CORPORATIVAS
 from conexion import conectar_db, registrar_auditoria, liberar_conexion
+from tareas_seguras import ejecutar_en_hilo
 import tabla_universal as _tabla_universal
 
 # 🤖 Lectura de comprobantes con IA (Google Gemini). Si la librería no está

@@ -203,6 +203,15 @@ def conectar_db(silencioso=False):
     try:
         if _connection_pool:
             conn = _connection_pool.getconn()
+            try:
+                with conn.cursor() as cur_sp:
+                    cur_sp.execute("RESET search_path")
+                conn.commit()
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
             if conn is not None and _rol_sesion:
                 try:
                     with conn.cursor() as cur:

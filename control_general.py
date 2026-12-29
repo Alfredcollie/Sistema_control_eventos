@@ -1664,7 +1664,7 @@ class ControlGeneralEventos:
         self.v_login = ctk.CTkToplevel(self.root)
         self.v_login.title("Acceso Seguro")
         aplicar_icono_ventana(self.v_login)
-        ancho_ventana, alto_ventana = 400, 520
+        ancho_ventana, alto_ventana = 400, 560
         self.v_login.geometry(f"{ancho_ventana}x{alto_ventana}")
         self.v_login.resizable(False, False)
         self.v_login.grab_set()
@@ -1723,12 +1723,20 @@ class ControlGeneralEventos:
         ent_user.focus()
         ctk.CTkLabel(frame_log, text="Contraseña:", font=("Arial", 11, "bold")).pack(anchor="w", padx=30, pady=2)
         ent_pass = ctk.CTkEntry(frame_log, width=300, font=("Arial", 12), show="*")
-        ent_pass.pack(pady=(0, 25))
+        ent_pass.pack(pady=(0, 8))
+        self.lbl_aviso_login = ctk.CTkLabel(
+            frame_log, text="", font=("Arial", 10), text_color="#c0392b",
+            wraplength=320, justify="left")
+        self.lbl_aviso_login.pack(pady=(0, 8))
         ent_pass.bind("<Return>", lambda e: verificar_credenciales())
 
         def verificar_credenciales():
             user = ent_user.get().strip().lower()
             clave = ent_pass.get().strip()
+            try:
+                self.lbl_aviso_login.configure(text="")
+            except Exception:
+                pass
 
             try:
                 sesion = api_cliente.login_escritorio(user, clave)
@@ -1741,7 +1749,11 @@ class ControlGeneralEventos:
                     mensaje = "Demasiados intentos fallidos. Espera unos minutos antes de volver a intentarlo."
                 else:
                     mensaje = e.detail or "No se pudo iniciar sesión."
-                self._aviso_login("error", "Acceso Denegado", mensaje)
+                try:
+                    self.lbl_aviso_login.configure(text=mensaje)
+                except Exception:
+                    self._aviso_login("error", "Acceso Denegado", mensaje)
+                self._traer_login_al_frente()
                 if e.status_code == 401:
                     ent_pass.delete(0, tk.END)
                     ent_user.focus()

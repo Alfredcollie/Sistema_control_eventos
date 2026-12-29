@@ -13517,13 +13517,120 @@ class CuentasPorPagarTab:
             if not r:
                 return
             self._soporte_escaneado = r
-            # 🤖 1) Lectura con IA (Gemini): fecha, monto SIN comisión y N° de operación.
-            _aviso_ia = self._aviso_pago_ia()
+            # ⚡ Híbrido (igual que Flota): la IA (Gemini) trabaja en segundo
+            #    plano mientras el OCR local lee el comprobante en paralelo.
+            #    Si la IA tarda o falla se usan los datos del OCR sin repetir
+            #    la lectura ni esperar 20-30 s con la ventana congelada.
+            import threading
+            _t_inicio = time.time()
+            _ia_holder = {"done": False, "datos": None}
+
+            def _ia_bg():
+                try:
+                    _ia_holder["datos"] = self._leer_pago_ia(r)
+                except Exception as e_ia:
+                    print("Aviso - comprobante de pago IA:", e_ia)
+                finally:
+                    _ia_holder["done"] = True
+
+            _ia_thread = threading.Thread(target=_ia_bg, daemon=True)
+            _ia_thread.start()
             try:
-                _datos_ia = self._leer_pago_ia(r)
-            finally:
-                self._cerrar_pago_ia(_aviso_ia)
-            if _datos_ia:
+                lbl_soporte.configure(
+                    text="🤖 Leyendo el comprobante con IA/OCR... espere",
+                    text_color="#b9770e")
+                v_pago.update_idletasks()
+            except Exception:
+                pass
+
+            # 🔤 Una sola lectura OCR local (la IA sigue trabajando aparte).
+            _texto = ""
+            try:
+                _texto = leer_ocr_windows(r) or ""
+            except Exception as e_ocr:
+                print("Aviso - OCR del soporte:", e_ocr)
+
+            def _campos_ocr(_txt):
+                _n, _f, _m = "", "", 0.0
+                try:
+                    _n = extraer_numero_operacion(_txt) or ""
+                except Exception:
+                    _n = ""
+                try:
+                    _f = extraer_fecha_comprobante(_txt) or ""
+                except Exception:
+                    _f = ""
+                try:
+                    _m = float(monto_del_comprobante(_txt) or 0)
+                except Exception:
+                    _m = 0.0
+                return _n, _f, _m
+
+            _num, _fecha, _monto = _campos_ocr(_texto)
+            if not (_num and _fecha and _monto > 0):
+                # 📅 Si el OCR rápido no completó los datos, una pasada corta
+                #    dirigida (máx. 8 s) mientras la IA sigue en paralelo.
+                try:
+                    _texto_retry = _ocr_comprobante_con_reintentos(
+                        [r], max_segundos=8) or ""
+                    if _texto_retry.strip():
+                        _texto = _texto_retry
+                        _num, _fecha, _monto = _campos_ocr(_texto)
+                except Exception as e_retry_ocr:
+                    print("Aviso - OCR dirigido del soporte:", e_retry_ocr)
+
+            def _comision_detectada():
+                """Comisión impresa; si no aparece, se deduce de «Total cobrado»."""
+                _com = 0.0
+                try:
+                    _com = float(comision_del_comprobante(_texto) or 0)
+                except Exception:
+                    _com = 0.0
+                if _com:
+                    return _com
+                try:
+                    _m_base = float(_monto or 0)
+                    _mt = re.search(r"total\s*cobrado[^\d]{0,15}([\d.,]+)",
+                                    _texto, re.IGNORECASE)
+                    if _mt:
+                        _tc = _numero_peru(_mt.group(1))
+                        if _tc > _m_base + 0.009:
+                            return round(_tc - _m_base, 2)
+                except Exception:
+                    pass
+                try:
+                    _m_base = float(_monto or 0)
+                    _cands = []
+                    for _mm in re.finditer(r"S[/.]\s*([\d.,]+)", _texto,
+                                           re.IGNORECASE):
+                        _val = _numero_peru(_mm.group(1))
+                        if _m_base < _val <= _m_base + 100:
+                            _cands.append(_val)
+                    if _cands:
+                        return round(min(_cands, key=lambda v: v - _m_base)
+                                     - _m_base, 2)
+                except Exception:
+                    pass
+                return 0.0
+
+            def _aplicar_datos_ia(_datos_ia):
+                """Vuelca lo leído por la IA; completa con el OCR lo que falte."""
+                if not _datos_ia:
+                    return False
+                _datos_ia = dict(_datos_ia)
+                try:
+                    if not _datos_ia.get("fecha"):
+                        _datos_ia["fecha"] = _fecha or ""
+                    if not _datos_ia.get("operacion"):
+                        _datos_ia["operacion"] = _num or ""
+                    if not float(_datos_ia.get("monto") or 0):
+                        _datos_ia["monto"] = _monto_pago_coherente(
+                            _monto, saldo_actual)
+                    if not float(_datos_ia.get("comision") or 0):
+                        _datos_ia["comision"] = float(
+                            _comision_detectada() or 0)
+                except Exception as e_comp:
+                    print("Aviso - completar datos IA con OCR:", e_comp)
                 try:
                     if _datos_ia.get("fecha"):
                         ent_fecha.delete(0, "end")
@@ -13561,111 +13668,107 @@ class CuentasPorPagarTab:
                             ent_monto.insert(0, formatear_numero_entrada(
                                 saldo_actual + _comision_ia))
                     actualizar_calc()
-                    lbl_soporte.configure(text="📎 " + os.path.basename(r), text_color="#1e8449")
+                    lbl_soporte.configure(
+                        text="📎 " + os.path.basename(r) + "   ·   lectura con IA",
+                        text_color="#1e8449")
                     _marcar_pagado_por_tercero(
                         v_pago, proveedor, _datos_ia.get("beneficiario"),
                         var_tercero, ent_tercero, _toggle_tercero,
                         ordenante=_datos_ia.get("ordenante"),
                         titular=_datos_ia.get("titular"))
-                    return
+                    return True
                 except Exception as e_ia_fill:
                     print("Aviso - datos IA del soporte:", e_ia_fill)
-            # 📅 Se completan los datos leídos del archivo (fecha, operación, monto)
-            _d_arch = {}
-            _texto = ""
-            _aviso_carga = _aviso_ocr_comprobante(v_pago)
-            try:
-                _d_arch = datos_de_comprobante(r) or {}
-            finally:
-                _cerrar_aviso_ocr_comprobante(_aviso_carga)
-            try:
-                if _d_arch.get("fecha"):
-                    _f = _fecha_dd_mm_aaaa(str(_d_arch["fecha"]))
-                    ent_fecha.delete(0, "end"); ent_fecha.insert(0, _f)
-                if _d_arch.get("operacion") and not ent_operacion.get().strip():
-                    ent_operacion.insert(0, str(_d_arch["operacion"]))
-                if _d_arch.get("monto") and not ent_monto.get().strip():
-                    _m_arch = _monto_pago_coherente(_d_arch.get("monto"), saldo_actual)
-                    if _m_arch > 0:
-                        ent_monto.insert(0, formatear_numero_entrada(_m_arch))
-            except Exception as e_cs:
-                print("Aviso - datos del archivo de soporte:", e_cs)
-            _num, _fecha, _monto = "", "", 0.0
-            try:
-                _texto = leer_ocr_windows(r)
-                if not _texto.strip():
+                    return False
+
+            def _aplicar_ocr():
+                """Vuelca los datos del OCR local (sin volver a leer el archivo)."""
+                if _num:
                     try:
-                        import escaner as _esc
-                        _texto = _esc.texto_de_resultados(_esc.ocr_paginas([r]))
+                        ent_operacion.delete(0, "end")
+                        ent_operacion.insert(0, str(_num))
                     except Exception:
-                        _texto = ""
-                if _texto.strip():
+                        pass
+                if _fecha:
                     try:
-                        _num = extraer_numero_operacion(_texto) or ""
+                        ent_fecha.delete(0, "end")
+                        ent_fecha.insert(0, _fecha_dd_mm_aaaa(_fecha))
                     except Exception:
-                        _num = ""
+                        pass
+                _monto_aplicar = _monto_pago_coherente(_monto, saldo_actual)
+                if _monto_aplicar and float(_monto_aplicar) > 0:
                     try:
-                        _fecha = extraer_fecha_comprobante(_texto) or ""
+                        ent_monto.delete(0, "end")
+                        ent_monto.insert(0, formatear_numero_entrada(float(_monto_aplicar)))
                     except Exception:
-                        _fecha = ""
-                    try:
-                        _monto = monto_del_comprobante(_texto) or 0.0
-                    except Exception:
-                        _monto = 0.0
-            except Exception as e_ocr:
-                print("Aviso - OCR del soporte:", e_ocr)
-            if _num:
+                        pass
                 try:
-                    ent_operacion.delete(0, "end")
-                    ent_operacion.insert(0, str(_num))
-                except Exception:
-                    pass
-            if _fecha:
-                try:
-                    ent_fecha.delete(0, "end")
-                    ent_fecha.insert(0, _fecha_dd_mm_aaaa(_fecha))
-                except Exception:
-                    pass
-            _monto = _monto_pago_coherente(_monto, saldo_actual)
-            if _monto and float(_monto) > 0:
-                try:
-                    ent_monto.delete(0, "end")
-                    ent_monto.insert(0, formatear_numero_entrada(float(_monto)))
-                    actualizar_calc()
-                except Exception:
-                    pass
-            try:
-                # 🏦 Comisión interbancaria leída del archivo: se marca el check
-                #    y, si el pago era por el saldo, el monto pasa a saldo + comisión.
-                _comision = 0.0
-                try:
-                    _comision = float((_d_arch or {}).get("comision") or 0)
+                    # 🏦 Comisión interbancaria leída del archivo: se marca el check
+                    #    y, si el pago era por el saldo, el monto pasa a saldo + comisión.
+                    _comision = 0.0
+                    if str(_texto or "").strip():
+                        _comision = float(_comision_detectada() or 0)
                 except Exception:
                     _comision = 0.0
-                if not _comision and str(_texto or "").strip():
-                    _comision = comision_del_comprobante(_texto)
-            except Exception:
-                _comision = 0.0
-            if _comision > 0:
+                if _comision > 0:
+                    try:
+                        var_comision.set(True)
+                        ent_comision.delete(0, "end")
+                        ent_comision.insert(0, formatear_numero_entrada(_comision))
+                        _monto_actual = (_a_numero(ent_monto.get())
+                                         if ent_monto.get().strip() else 0.0)
+                        if (not ent_monto.get().strip()
+                                or abs(_monto_actual - saldo_actual) < 0.01
+                                or abs(_monto_actual - (saldo_actual + _comision)) < 0.01):
+                            ent_monto.delete(0, "end")
+                            ent_monto.insert(0, formatear_numero_entrada(
+                                saldo_actual + _comision))
+                    except Exception as e_com2:
+                        print("Aviso - comisión del soporte:", e_com2)
                 try:
-                    var_comision.set(True)
-                    ent_comision.delete(0, "end")
-                    ent_comision.insert(0, formatear_numero_entrada(_comision))
-                    _monto_actual = (_a_numero(ent_monto.get())
-                                     if ent_monto.get().strip() else 0.0)
-                    if (not ent_monto.get().strip()
-                            or abs(_monto_actual - saldo_actual) < 0.01
-                            or abs(_monto_actual - (saldo_actual + _comision)) < 0.01):
-                        ent_monto.delete(0, "end")
-                        ent_monto.insert(0, formatear_numero_entrada(
-                            saldo_actual + _comision))
                     actualizar_calc()
-                except Exception as e_com2:
-                    print("Aviso - comisión del soporte:", e_com2)
+                except Exception:
+                    pass
+                try:
+                    if _num or _fecha or _monto > 0:
+                        lbl_soporte.configure(
+                            text="📎 " + os.path.basename(r) + "   ·   lectura con OCR local",
+                            text_color="#1e8449")
+                    else:
+                        lbl_soporte.configure(
+                            text=("📎 " + os.path.basename(r) +
+                                  "\nNo se pudo leer el comprobante; complete los datos a mano."),
+                            text_color="#b9770e")
+                except Exception:
+                    pass
+                try:
+                    print("[Comprobante pago] datos por OCR en %.1f s"
+                          % (time.time() - _t_inicio))
+                except Exception:
+                    pass
+
+            _ocr_completo = bool(_num and _fecha and _monto > 0)
+            if _ocr_completo:
+                # El OCR ya tiene datos usables: solo se espera un momento
+                # corto a la IA (si trae fecha/monto/operación, se usa).
+                try:
+                    _ia_thread.join(3.0)
+                except Exception:
+                    pass
+                if _aplicar_datos_ia(_ia_holder.get("datos")):
+                    return
+                _aplicar_ocr()
+                return
+
+            # OCR incompleto: se espera un poco más a la IA y luego se usa
+            # el OCR; nunca se queda el usuario esperando 30 s.
             try:
-                lbl_soporte.configure(text="📎 " + os.path.basename(r), text_color="#1e8449")
+                _ia_thread.join(10.0)
             except Exception:
                 pass
+            if _aplicar_datos_ia(_ia_holder.get("datos")):
+                return
+            _aplicar_ocr()
 
         def ver_soporte():
             """Muestra el comprobante en el visor interno (la ventana es modal)."""

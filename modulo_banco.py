@@ -2829,22 +2829,175 @@ class ModuloBancoApp:
                 pass
 
     def _cargar_extras_saldos(self, bancos=None):
-        """Líneas de estado de cuenta y manuales por cuenta, para el saldo.
+        """Líneas de estado de cuenta, manuales, ignorados y conciliados.
 
-        Se llama en segundo plano: así el saldo puede usar el banco sin
-        congelar la ventana con consultas a Supabase.
+        Se llama en segundo plano. Antes se abría una conexión por cada tabla
+        y por cada cuenta (con 2 cuentas eran 4 viajes de ~0,5 s cada uno).
+        Ahora se lee todo en UNA conexión y se reparte en memoria.
         """
+        lista = list(bancos or self.bancos or [])
         extras = {}
-        for b in (bancos or self.bancos or []):
+        for b in lista:
             clave = (str(b.get("banco", "")), str(b.get("cuenta", "") or ""))
+            extras[clave] = {
+                "pdf": [],
+                "manuales": [],
+                "ignorados": {"sistema": set(), "estado_cuenta": set()},
+                "conciliados": set(),
+                "periodos": set(),
+            }
+        if not lista:
+            return extras
+
+        indice = {}
+        for b in lista:
+            clave = (str(b.get("banco", "")), str(b.get("cuenta", "") or ""))
+            indice[(clave[0].upper(), clave[1])] = (clave, b)
+
+        conn = conectar_db(silencioso=True)
+        if not conn:
+            return extras
+        try:
+            with conn.cursor() as c:
+                # 1) Líneas de estado de cuenta de TODAS las cuentas.
+                try:
+                    c.execute(
+                        "SELECT banco, cuenta, fecha, descripcion, monto, saldo, "
+                        "COALESCE(periodo, '') "
+                        "FROM conciliacion_movimientos_pdf ORDER BY id")
+                    for banco_r, cuenta_r, fecha, desc, monto, saldo, periodo in c.fetchall():
+                        destino = indice.get((str(banco_r or "").upper(), str(cuenta_r or "")))
+                        if not destino:
+                            continue
+                        clave_dest, _b = destino
+                        fila = {
+                            "fecha": fecha or "",
+                            "descripcion": desc or "",
+                            "monto": float(monto or 0),
+                            "saldo": (float(saldo) if saldo is not None else None),
+                            "periodo": str(periodo or ""),
+                            "banco": clave_dest[0],
+                            "cuenta": clave_dest[1],
+                        }
+                        extras[clave_dest]["pdf"].append(fila)
+                        if fila["fecha"]:
+                            extras[clave_dest]["periodos"].add(str(fila["fecha"])[:7])
+                except Exception as error:
+                    print("[Saldos] no se pudieron leer los estados de cuenta:", error)
+
+                # 2) Movimientos manuales de TODOS los bancos.
+                try:
+                    c.execute(
+                        "SELECT banco, cuenta, id, fecha, descripcion, monto, tipo, estado, "
+                        "COALESCE(categoria, ''), COALESCE(subcategoria, ''), "
+                        "COALESCE(evento, ''), COALESCE(chofer, ''), COALESCE(comision, 0), "
+                        "COALESCE(interbancario, FALSE), COALESCE(es_cruzada, FALSE), "
+                        "COALESCE(numero_operacion, ''), COALESCE(tabla, '') "
+                        "FROM conciliacion_bancaria WHERE origen = 'manual' ORDER BY id")
+                    filas_manual = c.fetchall()
+                except Exception:
+                    conn.rollback()
+                    try:
+                        c.execute(
+                            "SELECT banco, cuenta, id, fecha, descripcion, monto, tipo, estado "
+                            "FROM conciliacion_bancaria WHERE origen = 'manual' ORDER BY id")
+                        filas_manual = [
+                            (r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7],
+                             "", "", "", "", 0, False, False, "", "")
+                            for r in c.fetchall()]
+                    except Exception as error:
+                        print("[Saldos] no se pudieron leer los manuales:", error)
+                        filas_manual = []
+                for fila in filas_manual:
+                    (banco_r, cuenta_r, idp, fecha, desc, monto, tipo, estado,
+                     categoria, subcategoria, evento, chofer, comision,
+                     interbancario, es_cruzada, num_oper, tabla_real) = fila
+                    destino = indice.get((str(banco_r or "").upper(), str(cuenta_r or "")))
+                    if not destino:
+                        continue
+                    clave_dest, _b = destino
+                    extras[clave_dest]["manuales"].append({
+                        "id": idp, "fecha": fecha or "", "descripcion": desc or "",
+                        "monto": float(monto or 0), "tipo": tipo or "ingreso",
+                        "tabla": (tabla_real or "conciliacion"),
+                        "estado": estado or "pendiente",
+                        "categoria": categoria or "",
+                        "subcategoria": subcategoria or "",
+                        "evento": evento or "", "chofer": chofer or "",
+                        "comision": float(comision or 0),
+                        "interbancario": bool(interbancario),
+                        "es_cruzada": bool(es_cruzada),
+                        "numero_operacion": num_oper or "",
+                        "documento": num_oper or "",
+                    })
+
+                # 3) Movimientos ignorados (agrupados por nombre de banco).
+                ignorados_por_banco = {}
+                try:
+                    c.execute(
+                        "SELECT banco, origen, COALESCE(tabla, ''), "
+                        "COALESCE(id_movimiento, 0), COALESCE(fecha, ''), "
+                        "COALESCE(monto, 0), COALESCE(descripcion, '') "
+                        "FROM conciliacion_ignorados")
+                    for banco_r, origen, tabla, idm, fecha, monto, desc in c.fetchall():
+                        clave_ig = self._clave_ignorado(
+                            origen, tabla, idm, fecha, monto, desc)
+                        datos = ignorados_por_banco.setdefault(
+                            str(banco_r or ""),
+                            {"sistema": set(), "estado_cuenta": set()})
+                        datos.setdefault(origen or "", set()).add(clave_ig)
+                except Exception as error:
+                    print("[Saldos] no se pudieron leer los ignorados:", error)
+                for b in lista:
+                    clave = (str(b.get("banco", "")), str(b.get("cuenta", "") or ""))
+                    datos = ignorados_por_banco.get(str(b.get("banco", "")), {})
+                    copia = {k: set(v) for k, v in datos.items()}
+                    copia.setdefault("sistema", set())
+                    copia.setdefault("estado_cuenta", set())
+                    extras[clave]["ignorados"] = copia
+
+                # 4) Filas ya conciliadas (para no volver a consultarlas al
+                #    pintar la conciliación inicial).
+                conciliados_por_banco = {}
+                try:
+                    c.execute(
+                        "SELECT banco, COALESCE(origen, ''), COALESCE(id_movimiento, 0), "
+                        "COALESCE(fecha, ''), COALESCE(monto, 0), "
+                        "COALESCE(descripcion, ''), COALESCE(cuenta, '') "
+                        "FROM conciliacion_bancaria "
+                        "WHERE estado = 'conciliado' "
+                        "AND COALESCE(origen, '') <> 'manual'")
+                    for banco_r, origen, idm, fecha, monto, desc, cuenta in c.fetchall():
+                        conciliados_por_banco.setdefault(str(banco_r or ""), []).append(
+                            (origen, idm, fecha, monto, desc, cuenta))
+                except Exception as error:
+                    print("[Saldos] no se pudieron leer los conciliados:", error)
+                    conciliados_por_banco = {}
+                for b in lista:
+                    clave = (str(b.get("banco", "")), str(b.get("cuenta", "") or ""))
+                    conjunto = set()
+                    for origen, idm, fecha, monto, desc, cuenta in conciliados_por_banco.get(
+                            str(b.get("banco", "")), []):
+                        o = origen or ""
+                        if o.startswith("s:"):
+                            base, tabla = "sistema", o[2:]
+                        elif o.startswith("sistema:"):
+                            base, tabla = "sistema", o[8:]
+                        elif o in ("e", "estado_cuenta"):
+                            base, tabla = "estado_cuenta", ""
+                        else:
+                            base, tabla = o, ""
+                        if (tabla in ("transferencias_bancarias", "tx_comision")
+                                and _norm_texto(cuenta) != _norm_texto(b.get("cuenta"))):
+                            continue
+                        conjunto.add(self._clave_conciliado(
+                            base, tabla, idm, fecha, monto, desc))
+                    extras[clave]["conciliados"] = conjunto
+        finally:
             try:
-                extras[clave] = {
-                    "pdf": self._cargar_movimientos_pdf(b) or [],
-                    "manuales": self.cargar_manuales(b) or [],
-                }
-            except Exception as error:
-                print("[Saldos] no se pudieron cargar los extras:", error)
-                extras[clave] = {"pdf": [], "manuales": []}
+                liberar_conexion(conn)
+            except Exception:
+                pass
         return extras
 
     def _cargar_datos_iniciales(self):
@@ -2872,6 +3025,7 @@ class ModuloBancoApp:
             return
         self.bancos = estado.get("bancos") or []
         self._cache_saldos_extra = estado.get("extras_saldos") or {}
+        self._reporte_inicial_cache = True
         self._actualizar_combos_bancos()
         # 🔄 Si la pestaña de Conciliación ya está abierta, se carga ahora que hay bancos
         try:
@@ -2881,15 +3035,22 @@ class ModuloBancoApp:
         except Exception:
             pass
         self.refrescar_saldos(estado.get("datos"))
-        # 🔄 Ahora que hay bancos, se carga la conciliación del mes en curso
+        # 🔄 La conciliación es OTRA pestaña. Si el usuario está en Saldos no se
+        #    calcula en vano: al entrar a Conciliación se genera el reporte.
         try:
-            # 🚀 no se bloquea la pestaña: la conciliación se carga un instante después
-            self.frame_main.after(600, self._cargar_conciliacion_cuando_haya_bancos)
+            _tab_actual = str(self.tabview.get() or "")
         except Exception:
+            _tab_actual = ""
+        if "conciliaci" in _tab_actual.lower():
             try:
-                self._cargar_conciliacion_cuando_haya_bancos()
+                self.frame_main.after(
+                    120,
+                    lambda: self._cargar_conciliacion_cuando_haya_bancos(usar_cache=True))
             except Exception:
-                pass
+                try:
+                    self._cargar_conciliacion_cuando_haya_bancos(usar_cache=True)
+                except Exception:
+                    pass
         self._pintar_transferencias(estado.get("transferencias") or [])
 
     def actualizar_conciliacion_banco(self):
@@ -2926,13 +3087,8 @@ class ModuloBancoApp:
             except Exception:
                 nombre = ""
         if "Conciliaci" in (nombre or ""):
-            # 🔄 Al entrar a Conciliación se recarga sola: en Compras/Cobranza
-            #    pudieron registrarse pagos o borrarse facturas. Así el botón
-            #    «Cargar Movimientos» queda sólo para forzar la actualización.
-            try:
-                self.generar_reporte()
-            except Exception as error:
-                print("Aviso - refresco de conciliación al entrar:", error)
+            # La carga la hace _vigilar_tab_conciliacion (una sola vez). Hacerlo
+            # también aquí ejecutaba el cruce dos veces al entrar.
             return
         if "Saldo de Bancos" not in (nombre or ""):
             return
@@ -2958,6 +3114,7 @@ class ModuloBancoApp:
                 messagebox.showerror("Banco", str(estado["error"]), parent=self.parent_frame)
                 return
             self._cache_saldos_extra = estado.get("extras_saldos") or {}
+            self._reporte_inicial_cache = True
             self.refrescar_saldos(estado["datos"])
 
         ejecutar_en_hilo(self.parent_frame, _trabajo, al_terminar=_terminar)
@@ -3271,7 +3428,12 @@ class ModuloBancoApp:
 
         # 📄 Qué estados de cuenta están CARGADOS para esta cuenta (a la vista).
         try:
-            _periodos = sorted(self._periodos_cargados(banco))
+            _clave_pdf = (str(banco.get("banco", "")), str(banco.get("cuenta", "") or ""))
+            _extras_pdf = (getattr(self, "_cache_saldos_extra", None) or {}).get(_clave_pdf) or {}
+            if "periodos" in _extras_pdf:
+                _periodos = sorted(_extras_pdf["periodos"])
+            else:
+                _periodos = sorted(self._periodos_cargados(banco))
             _meses = {"01": "ene", "02": "feb", "03": "mar", "04": "abr", "05": "may",
                       "06": "jun", "07": "jul", "08": "ago", "09": "sep", "10": "oct",
                       "11": "nov", "12": "dic"}
@@ -3331,10 +3493,15 @@ class ModuloBancoApp:
         # 🚫 Los asientos que el usuario eliminó de la conciliación NO deben
         #    seguir sumando al saldo (antes se ocultaban de la tabla pero el
         #    saldo los seguía contando: al borrar uno, el saldo no cambiaba).
-        try:
-            _ignorados = self.cargar_ignorados(banco)
-        except Exception:
-            _ignorados = {"sistema": set(), "estado_cuenta": set()}
+        _clave_cache = (str(banco.get("banco", "")), str(banco.get("cuenta", "") or ""))
+        _extras = (getattr(self, "_cache_saldos_extra", None) or {}).get(_clave_cache) or {}
+        if isinstance(_extras.get("ignorados"), dict):
+            _ignorados = _extras["ignorados"]
+        else:
+            try:
+                _ignorados = self.cargar_ignorados(banco)
+            except Exception:
+                _ignorados = {"sistema": set(), "estado_cuenta": set()}
         _ign_sistema = _ignorados.get("sistema", set())
         _ign_pdf = _ignorados.get("estado_cuenta", set())
         movs_sistema = [
@@ -3566,10 +3733,15 @@ class ModuloBancoApp:
         # 🧾 El saldo grande es el DEL SISTEMA: solo lo registrado en el programa.
         #    El estado de cuenta se compara aparte (más abajo) y nunca reemplaza
         #    al saldo: los pagos con tarjeta aparecen en el banco días después.
-        try:
-            _ignorados = self.cargar_ignorados(banco)
-        except Exception:
-            _ignorados = {"sistema": set(), "estado_cuenta": set()}
+        _clave_cache = (str(banco.get("banco", "")), str(banco.get("cuenta", "") or ""))
+        _extras = (getattr(self, "_cache_saldos_extra", None) or {}).get(_clave_cache) or {}
+        if isinstance(_extras.get("ignorados"), dict):
+            _ignorados = _extras["ignorados"]
+        else:
+            try:
+                _ignorados = self.cargar_ignorados(banco)
+            except Exception:
+                _ignorados = {"sistema": set(), "estado_cuenta": set()}
         movs_todos = self._movimientos_para_libro(banco, movs_sistema, ignorados=_ignorados)
         saldo_inicial = normalizar_monto(banco.get("saldo_inicial", ""))
 
@@ -3902,10 +4074,14 @@ class ModuloBancoApp:
         except Exception as error:
             print("[Conciliación] aviso de ya conciliados:", error)
 
-    def cargar_movimientos_sistema(self, banco, mes=None):
-        """Compatibilidad: movimientos de un banco (consulta la base de datos)."""
+    def cargar_movimientos_sistema(self, banco, mes=None, datos=None):
+        """Compatibilidad: movimientos de un banco (consulta la base de datos).
+
+        Si se pasa 'datos' (lo que devuelve _cargar_movimientos_crudos) se usa
+        esa lectura ya hecha y no se vuelve a consultar Supabase.
+        """
         self._avisar_ya_conciliados()
-        return self._movimientos_de_banco(banco, mes=mes)
+        return self._movimientos_de_banco(banco, datos=datos, mes=mes)
 
     def ver_movimientos(self, banco):
         resumen = self.calcular_resumen(banco)
@@ -4933,7 +5109,7 @@ class ModuloBancoApp:
     # -----------------------------------------------------
     # TAB: CONCILIACION BANCARIA
     # -----------------------------------------------------
-    def _cargar_conciliacion_cuando_haya_bancos(self, intentos=60):
+    def _cargar_conciliacion_cuando_haya_bancos(self, intentos=60, usar_cache=False):
         """Carga la conciliación del MES EN CURSO en cuanto los bancos están listos.
 
         Los bancos llegan de la base en segundo plano; si todavía no están, se
@@ -4942,7 +5118,10 @@ class ModuloBancoApp:
         if not getattr(self, "bancos", None):
             if intentos > 0:
                 try:
-                    self.frame_main.after(500, lambda: self._cargar_conciliacion_cuando_haya_bancos(intentos - 1))
+                    self.frame_main.after(
+                        500,
+                        lambda: self._cargar_conciliacion_cuando_haya_bancos(
+                            intentos - 1, usar_cache))
                 except Exception:
                     pass
             return
@@ -4951,7 +5130,8 @@ class ModuloBancoApp:
         except Exception:
             pass
         try:
-            self.generar_reporte()
+            self._reporte_inicial_cache = False
+            self.generar_reporte(usar_cache=usar_cache)
         except Exception as e:
             print("Aviso - carga de conciliación:", e)
 
@@ -4974,7 +5154,10 @@ class ModuloBancoApp:
                 except Exception:
                     pass
                 try:
-                    self.frame_main.after(80, self.generar_reporte)
+                    _usar_cache = bool(getattr(self, "_reporte_inicial_cache", False))
+                    self._reporte_inicial_cache = False
+                    self.frame_main.after(
+                        80, lambda uc=_usar_cache: self.generar_reporte(usar_cache=uc))
                 except Exception:
                     pass
         elif not es_conc:
@@ -5228,11 +5411,8 @@ class ModuloBancoApp:
             ctk.CTkLabel(f_pie, text="■ " + _texto, font=(FAMILIA, 11),
                          text_color=_color).pack(side="right", padx=10)
 
-        # 🔄 Carga inicial de la conciliación (mes en curso) en cuanto haya bancos
-        try:
-            self.frame_main.after(600, self._cargar_conciliacion_cuando_haya_bancos)
-        except Exception:
-            pass
+        # La carga inicial de esta pestaña se hace al entrar (o al terminar de
+        # cargar los bancos si ya está abierta), no al construir el módulo.
 
     def banco_seleccionado(self):
         etiquetas = [construir_etiqueta_banco(b) for b in self.bancos]
@@ -8426,6 +8606,23 @@ class ModuloBancoApp:
         finally:
             liberar_conexion(conn)
 
+    @staticmethod
+    def _pdf_del_mes(lineas, mes_key):
+        """Filtra en memoria las líneas que ya se trajeron de la base.
+
+        Reproduce el filtro de _cargar_movimientos_pdf: acepta las filas con
+        'periodo' igual al mes y las antiguas sin período cuya fecha es del mes.
+        """
+        if not mes_key:
+            return list(lineas or [])
+        salida = []
+        for linea in (lineas or []):
+            periodo = str(linea.get("periodo") or "")
+            fecha = normalizar_fecha(linea.get("fecha", ""))
+            if periodo == mes_key or (not periodo and fecha.startswith(mes_key)):
+                salida.append(linea)
+        return salida
+
     def _cargar_movimientos_pdf(self, banco, periodo=None):
         """Líneas del estado de cuenta de este banco.
 
@@ -9087,7 +9284,9 @@ class ModuloBancoApp:
             return False
         return _dias_entre_fechas(asiento.get("fecha"), linea.get("fecha")) <= max_dias
 
-    def _traer_pendientes_mes_anterior(self, banco, mes_key, sys_movs, bank_movs, comision=0.0):
+    def _traer_pendientes_mes_anterior(self, banco, mes_key, sys_movs, bank_movs, comision=0.0,
+                                       datos=None, cache_ignorados=None,
+                                       cache_conciliados=None):
         """Asientos de fin del mes anterior que aparecen en este estado de cuenta.
 
         Sirve para pagos como el del 30/09 que el banco posteó el 02/10: se
@@ -9106,15 +9305,25 @@ class ModuloBancoApp:
         if not primeros:
             return []
         try:
-            previos = self.cargar_movimientos_sistema(banco, mes=mes_prev) or []
+            previos = self.cargar_movimientos_sistema(
+                banco, mes=mes_prev, datos=datos) or []
         except Exception as error:
             print("[Conciliación] pendientes mes anterior:", error)
             return []
-        try:
-            ignorados = self.cargar_ignorados(banco).get("sistema", set())
-            conciliados = self.cargar_conciliados(banco)
-        except Exception:
-            ignorados, conciliados = set(), set()
+        if isinstance(cache_ignorados, dict):
+            ignorados = cache_ignorados.get("sistema", set())
+        else:
+            try:
+                ignorados = self.cargar_ignorados(banco).get("sistema", set())
+            except Exception:
+                ignorados = set()
+        if cache_conciliados is not None:
+            conciliados = cache_conciliados
+        else:
+            try:
+                conciliados = self.cargar_conciliados(banco)
+            except Exception:
+                conciliados = set()
         existentes = {(m.get("tabla"), m.get("id"),
                        normalizar_fecha(m.get("fecha")),
                        round(float(m.get("monto") or 0), 2)) for m in sys_movs}
@@ -9157,7 +9366,8 @@ class ModuloBancoApp:
                 salida.append(copia)
         return salida
 
-    def _marcar_pendientes_siguiente(self, filas, banco, mes_key, comision=0.0):
+    def _marcar_pendientes_siguiente(self, filas, banco, mes_key, comision=0.0,
+                                     cache_pdf=None, cache_ignorados=None):
         """Marca los asientos de fin de mes que aparecen en el estado siguiente."""
         mes_next = self._mes_desplazado(mes_key, 1)
         if not mes_next:
@@ -9185,8 +9395,14 @@ class ModuloBancoApp:
         if not candidatos:
             return []
         try:
-            lineas_next = self._cargar_movimientos_pdf(banco, mes_next) or []
-            ign_pdf = self.cargar_ignorados(banco).get("estado_cuenta", set())
+            if cache_pdf is not None:
+                lineas_next = self._pdf_del_mes(cache_pdf, mes_next)
+            else:
+                lineas_next = self._cargar_movimientos_pdf(banco, mes_next) or []
+            if isinstance(cache_ignorados, dict):
+                ign_pdf = cache_ignorados.get("estado_cuenta", set())
+            else:
+                ign_pdf = self.cargar_ignorados(banco).get("estado_cuenta", set())
             lineas_next = [b for b in lineas_next
                            if self._clave_ignorado("estado_cuenta", "", 0, b.get("fecha"),
                                                    b.get("monto"), b.get("descripcion"))
@@ -9729,7 +9945,7 @@ class ModuloBancoApp:
                             "%d asiento(s) quedaron sin conciliar."
                             % (len(quitar) + len(deshacer)), parent=self.parent_frame)
 
-    def generar_reporte(self):
+    def generar_reporte(self, usar_cache=False):
         banco = self.banco_seleccionado()
         if not banco:
             self.lbl_resumen.configure(text="⚠️ No hay banco seleccionado.")
@@ -9751,9 +9967,16 @@ class ModuloBancoApp:
         self._diferencias_clave = (banco.get("banco", ""),
                                    banco.get("cuenta", ""),
                                    mes_key or "")
-        if (not getattr(self, "movimientos_pdf", None)
-                or getattr(self, "_banco_pdf", None) != _banco_actual
-                or getattr(self, "_mes_pdf", "") != _mes_actual):
+        _clave_cache = (str(banco.get("banco", "")), str(banco.get("cuenta", "") or ""))
+        _extras_cache = (getattr(self, "_cache_saldos_extra", None) or {}).get(_clave_cache) or {}
+        _cache_ok = bool(usar_cache and _extras_cache)
+        if _cache_ok and "pdf" in _extras_cache:
+            self.movimientos_pdf = self._pdf_del_mes(_extras_cache.get("pdf"), mes_key)
+            self._banco_pdf = _banco_actual
+            self._mes_pdf = _mes_actual
+        elif (not getattr(self, "movimientos_pdf", None)
+              or getattr(self, "_banco_pdf", None) != _banco_actual
+              or getattr(self, "_mes_pdf", "") != _mes_actual):
             try:
                 self.movimientos_pdf = self._cargar_movimientos_pdf(banco, mes_key)
                 self._banco_pdf = _banco_actual
@@ -9763,12 +9986,19 @@ class ModuloBancoApp:
 
 
         # 🚫 Movimientos que el usuario eliminó de esta conciliación: no se vuelven a cargar
-        ignorados = self.cargar_ignorados(banco)
+        if _cache_ok and isinstance(_extras_cache.get("ignorados"), dict):
+            ignorados = _extras_cache["ignorados"]
+        else:
+            ignorados = self.cargar_ignorados(banco)
         ign_sistema = ignorados.get("sistema", set())
         ign_pdf = ignorados.get("estado_cuenta", set())
 
         try:
-            movimientos_sistema = self.cargar_movimientos_sistema(banco, mes=mes_key)
+            if _cache_ok and getattr(self, "_datos_saldos", None) is not None:
+                movimientos_sistema = self.cargar_movimientos_sistema(
+                    banco, mes=mes_key, datos=self._datos_saldos)
+            else:
+                movimientos_sistema = self.cargar_movimientos_sistema(banco, mes=mes_key)
         except Exception as exc:
             messagebox.showerror("Banco", str(exc), parent=self.parent_frame)
             return
@@ -9788,7 +10018,11 @@ class ModuloBancoApp:
 
         # 📅 Solo los manuales del MES elegido: los de otros meses aparecían como
         #    «sobrantes» de este y ensuciaban el cruce.
-        manuales = [m for m in self.cargar_manuales(banco)
+        if _cache_ok and "manuales" in _extras_cache:
+            _manuales_fuente = _extras_cache.get("manuales") or []
+        else:
+            _manuales_fuente = self.cargar_manuales(banco)
+        manuales = [m for m in _manuales_fuente
                     if not mes_key
                     or normalizar_fecha(m.get("fecha")).startswith(mes_key)]
 
@@ -9825,7 +10059,15 @@ class ModuloBancoApp:
         #    no queden como «faltante» del mes siguiente.
         try:
             prev_pend = self._traer_pendientes_mes_anterior(
-                banco, mes_key, sys_movs, bank_movs, comision_bancaria)
+                banco, mes_key, sys_movs, bank_movs, comision_bancaria,
+                datos=(getattr(self, "_datos_saldos", None)
+                       if _cache_ok and getattr(self, "_datos_saldos", None) is not None
+                       else None),
+                cache_ignorados=(_extras_cache.get("ignorados")
+                                 if _cache_ok and isinstance(_extras_cache.get("ignorados"), dict)
+                                 else None),
+                cache_conciliados=(_extras_cache.get("conciliados")
+                                   if _cache_ok and "conciliados" in _extras_cache else None))
             for m in prev_pend:
                 m["_pendiente"] = True
                 sys_movs.append(m)
@@ -10103,7 +10345,10 @@ class ModuloBancoApp:
                          and normalizar_fecha(f.get("fecha_banco", "")).startswith(mes_key))]
         filas.sort(key=lambda f: (normalizar_fecha(f["fecha"]), f["monto"]))
         # 🔁 Reaplicar los movimientos ya conciliados (persistidos en la base)
-        conciliados = self.cargar_conciliados(banco)
+        if _cache_ok and "conciliados" in _extras_cache:
+            conciliados = _extras_cache["conciliados"]
+        else:
+            conciliados = self.cargar_conciliados(banco)
         for f in filas:
             if f.get("_sin_pareja"):
                 continue
@@ -10114,7 +10359,12 @@ class ModuloBancoApp:
         pendientes_siguiente = []
         try:
             pendientes_siguiente = self._marcar_pendientes_siguiente(
-                filas, banco, mes_key, comision_bancaria)
+                filas, banco, mes_key, comision_bancaria,
+                cache_pdf=(_extras_cache.get("pdf")
+                           if _cache_ok and "pdf" in _extras_cache else None),
+                cache_ignorados=(_extras_cache.get("ignorados")
+                                 if _cache_ok and isinstance(_extras_cache.get("ignorados"), dict)
+                                 else None))
         except Exception as error:
             print("[Conciliación] pendientes próximo mes:", error)
         self._filas_conc_full = list(filas)
@@ -10131,7 +10381,10 @@ class ModuloBancoApp:
         # 📅 Solo se puede hablar de SOBRANTES en meses con estado de cuenta cargado:
         #    si el mes no está cargado (por ejemplo el mes EN CURSO), sus asientos no
         #    son sobrantes, simplemente todavía no tienen estado de cuenta.
-        periodos_cargados = self._periodos_cargados(banco)
+        if _cache_ok and "periodos" in _extras_cache:
+            periodos_cargados = set(_extras_cache["periodos"])
+        else:
+            periodos_cargados = self._periodos_cargados(banco)
         # 🛡️ Se guarda en OTRO atributo: llamarlo igual que el método hacía que
         #    getattr devolviera el método y la tabla reventara al dibujarse.
         self._periodos_ok = set(periodos_cargados)

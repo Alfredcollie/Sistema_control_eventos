@@ -203,27 +203,32 @@ def conectar_db(silencioso=False):
     try:
         if _connection_pool:
             conn = _connection_pool.getconn()
-            try:
-                with conn.cursor() as cur_sp:
-                    cur_sp.execute("RESET search_path")
-                conn.commit()
-            except Exception:
+            if conn is not None:
                 try:
-                    conn.rollback()
-                except Exception:
-                    pass
-            if conn is not None and _rol_sesion:
-                try:
-                    with conn.cursor() as cur:
-                        cur.execute(sql.SQL("SET ROLE {}").format(sql.Identifier(_rol_sesion)))
-                    conn.commit()
+                    auto_anterior = conn.autocommit
+                    if not auto_anterior:
+                        try:
+                            if conn.status != psycopg2.extensions.STATUS_READY:
+                                conn.rollback()
+                        except Exception:
+                            pass
+                    conn.autocommit = True
+                    try:
+                        with conn.cursor() as cur:
+                            if _rol_sesion:
+                                cur.execute(sql.SQL("SET ROLE {}; RESET search_path").format(
+                                    sql.Identifier(_rol_sesion)))
+                            else:
+                                cur.execute("RESET search_path")
+                    finally:
+                        conn.autocommit = auto_anterior
                 except Exception as e:
                     try:
                         conn.rollback()
                     except Exception:
                         pass
                     if not silencioso:
-                        logging.error(f"No se pudo activar el rol temporal de la sesión: {e}")
+                        logging.error(f"No se pudo preparar el rol/search_path de la sesión: {e}")
             return conn
     except Exception as e:
         if not silencioso:

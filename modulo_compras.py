@@ -12329,6 +12329,49 @@ class CuentasPorPagarTab:
                         chr(10) + chr(10) +
                         "Sin cuenta bancaria el pago no se descuenta del saldo del banco.", parent=v)
 
+            # 💰 El monto ingresado SÍ se usa: antes se ignoraba y se registraba
+            #    el saldo completo de cada factura, aunque el comprobante fuera menor.
+            try:
+                monto_ingresado = _a_numero(ent_monto.get())
+            except ValueError:
+                return messagebox.showwarning(
+                    "Pagar varias facturas",
+                    "Ingrese un monto pagado válido.", parent=v)
+            if monto_ingresado <= 0:
+                return messagebox.showwarning(
+                    "Pagar varias facturas",
+                    "El monto pagado debe ser mayor a 0.", parent=v)
+            total_objetivo = sum(max(0.0, p["saldo"]) for p in pendientes)
+            comision_cruz = float(cruzada["comision"] or 0.0) if cruzada["activa"] else 0.0
+            maximo = total_objetivo + comision_cruz
+            if monto_ingresado > maximo + 0.01:
+                return messagebox.showerror(
+                    "Pagar varias facturas",
+                    "El monto ingresado (%s) supera el total a pagar (%s)."
+                    % (formatear_moneda(monto_ingresado), formatear_moneda(maximo)),
+                    parent=v)
+            if cruzada["activa"]:
+                if (abs(monto_ingresado - total_objetivo) > 0.01
+                        and abs(monto_ingresado - maximo) > 0.01):
+                    return messagebox.showwarning(
+                        "Pago cruzado",
+                        "El monto debe ser el total de las facturas (%s) o ese total más la comisión (%s)."
+                        % (formatear_moneda(total_objetivo), formatear_moneda(maximo)),
+                        parent=v)
+            pagando_parcial = (not cruzada["activa"]
+                               and monto_ingresado < total_objetivo - 0.005)
+            if pagando_parcial:
+                saldo_restante = round(total_objetivo - monto_ingresado, 2)
+                if not messagebox.askyesno(
+                        "Pago parcial",
+                        "El monto ingresado (%s) es menor al total de las facturas (%s)."
+                        "\n\nSe dejará un saldo pendiente de %s. ¿Desea continuar?"
+                        % (formatear_moneda(monto_ingresado),
+                           formatear_moneda(total_objetivo),
+                           formatear_moneda(saldo_restante)),
+                        parent=v):
+                    return
+
             ruta_bd = ""
             if estado_comp["ruta"]:
                 try:
@@ -12352,17 +12395,24 @@ class CuentasPorPagarTab:
             else:
                 fecha_pago, cuenta_pago, oper_pago = fecha_val, cuenta, oper
 
+            restante = round(monto_ingresado, 2)
             pagados, errores = 0, []
             for indice, p in enumerate(pendientes):
                 if p["saldo"] <= 0:
                     continue
                 try:
                     # la comisión interbancaria se suma UNA sola vez (primera factura)
-                    monto_pago = p["saldo"]
-                    comision_esta = 0.0
-                    if cruzada["activa"] and indice == 0 and cruzada["comision"] > 0:
-                        comision_esta = cruzada["comision"]
-                        monto_pago = monto_pago + comision_esta
+                    if cruzada["activa"]:
+                        monto_pago = p["saldo"]
+                        comision_esta = 0.0
+                        if indice == 0 and cruzada["comision"] > 0:
+                            comision_esta = cruzada["comision"]
+                            monto_pago = monto_pago + comision_esta
+                    else:
+                        monto_pago = round(min(float(p["saldo"]), restante), 2)
+                        if monto_pago <= 0:
+                            continue
+                        comision_esta = 0.0
                     archivo_pago = ruta_soporte_cruzada or ruta_bd
                     conn = conectar_db()
                     if not conn:
@@ -12390,6 +12440,8 @@ class CuentasPorPagarTab:
                                 print("Aviso - marcando la factura como cruzada:", e_cruz)
                     conn.commit()
                     liberar_conexion(conn)
+                    if not cruzada["activa"]:
+                        restante = round(restante - monto_pago, 2)
                     pagados += 1
                 except Exception as e:
                     errores.append("%s: %s" % (p["nro"], str(e)[:60]))
@@ -12412,7 +12464,13 @@ class CuentasPorPagarTab:
                 v.destroy()
             except Exception:
                 pass
-            msg = "Se pagaron %d factura(s) con el comprobante." % pagados
+            if pagando_parcial:
+                msg = "Se registraron %d pago(s) con el comprobante." % pagados
+                if restante > 0.005:
+                    msg += ("\n\nQueda un saldo pendiente de %s."
+                            % formatear_moneda(restante))
+            else:
+                msg = "Se pagaron %d factura(s) con el comprobante." % pagados
             if errores:
                 msg += "\n\nAlgunas no se pagaron:\n" + "\n".join(errores[:5])
             messagebox.showinfo("Éxito", msg,

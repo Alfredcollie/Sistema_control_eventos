@@ -1452,13 +1452,6 @@ def inicializar_seguridad_db():
                 conn.commit()
             except Exception: conn.rollback()
             
-            cursor.execute("SELECT COUNT(*) FROM usuarios")
-            if cursor.fetchone()[0] == 0:
-                # 🔒 No se crea un usuario con contraseña conocida incrustada en
-                #    el código. Los usuarios se crean desde el servidor/API con
-                #    una clave fuerte.
-                print("AVISO: no hay usuarios registrados. Cree uno con el "
-                      "procedimiento seguro del servidor (API).")
                 
             cursor.execute("""
             CREATE TABLE IF NOT EXISTS bitacora_auditoria (

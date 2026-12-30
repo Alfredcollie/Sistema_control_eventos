@@ -21,7 +21,7 @@ NOMBRES_SENSIBLES = {
     "tel_bot_token", "email_pass", "twi_token",
 }
 FRAGMENTOS_SENSIBLES = (
-    "password", "passwd", "secret", "api_key", "apikey", "token",
+    "pass", "secret", "api_key", "apikey", "token",
     "clave", "credencial", "credential", "private_key", "contrasena",
 )
 

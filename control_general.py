@@ -1091,7 +1091,7 @@ def _quitar_sensibles_config(datos):
         return copia
     except Exception:
         pass
-    fragmentos = ("password", "passwd", "secret", "api_key", "apikey", "token",
+    fragmentos = ("pass", "secret", "api_key", "apikey", "token",
                   "clave", "credencial", "credential", "private_key", "contrasena")
 
     def _limpiar(obj):

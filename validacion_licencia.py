@@ -26,9 +26,18 @@ SUPABASE_DB_NAME = "postgres"
 SUPABASE_PORT = "6543"
 
 
+def _licencias_locales_permitidas():
+    """True solo en desarrollo/pruebas; la app instalada valida por la API."""
+    if not getattr(sys, "frozen", False):
+        return True
+    return os.environ.get("EVENTOS_PERMITIR_CREDENCIALES_LICENCIA_LOCALES") == "1"
+
+
 def leer_credenciales_licencia():
     """Devuelve (usuario, contraseña) del rol de solo-lectura de licencias.
     Prioridad: keyring > variables de entorno > config_local.json empaquetado."""
+    if not _licencias_locales_permitidas():
+        return "", ""
     # Base: config empaquetado
     config = {}
     try:
@@ -153,6 +162,8 @@ def candidatos_credenciales_licencia():
     se prueba también la que trae el build (config_local.json), así una entrada
     antigua del Keychain/Credential Manager no deja la app sin licencia.
     """
+    if not _licencias_locales_permitidas():
+        return []
     pares = []
 
     # 1) llavero
@@ -212,6 +223,9 @@ def consultar_licencia_supabase(hwid):
         pass
 
     # Compatibilidad para desarrollo/pruebas locales desde el código fuente.
+    if not _licencias_locales_permitidas():
+        return False, ("No se pudo verificar la licencia en línea. Inicie sesión "
+                       "con conexión a Internet e inténtelo de nuevo.")
     pares = candidatos_credenciales_licencia()
     _log_licencia("HWID consultado=%r" % (hwid,))
     _log_licencia("candidatos=%d usuarios=%s" % (len(pares), [u for u, _p in pares]))

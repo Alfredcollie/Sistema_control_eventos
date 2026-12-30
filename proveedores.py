@@ -214,11 +214,10 @@ def consultar_ruc_en_internet(ruc, timeout=10, reintentos=3):
     import urllib.request
     import urllib.error
     try:
-        ctx = _ssl._create_unverified_context()
-    except AttributeError:
+        import certifi
+        ctx = _ssl.create_default_context(cafile=certifi.where())
+    except Exception:
         ctx = _ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = _ssl.CERT_NONE
 
     token = ""
     try:
@@ -886,11 +885,10 @@ class SistemaProveedores:
                 import os
                 
                 try:
-                    ctx = ssl._create_unverified_context()
-                except AttributeError:
+                    import certifi
+                    ctx = ssl.create_default_context(cafile=certifi.where())
+                except Exception:
                     ctx = ssl.create_default_context()
-                    ctx.check_hostname = False
-                    ctx.verify_mode = ssl.CERT_NONE
                 
                 token = ""
                 try:

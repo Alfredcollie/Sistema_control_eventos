@@ -1,0 +1,47 @@
+name: Auditoría de seguridad
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  secretos:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clonar el repositorio
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.11'
+
+      - name: Revisar secretos versionados
+        run: python verificar_secretos_repo.py
+
+      - name: Probar que el saneador elimina credenciales
+        run: |
+          python - <<'PY'
+          from preparar_config_local_build import quitar_campos_sensibles
+          datos = {
+              "ruta_drive": "x",
+              "gemini_api_key": "k",
+              "email_pass": "p",
+              "nested": {"token_api_fe": "t", "ok": 1},
+          }
+          quitados = quitar_campos_sensibles(datos)
+          assert "gemini_api_key" not in datos and "email_pass" not in datos
+          assert "token_api_fe" not in datos["nested"]
+          assert datos["nested"]["ok"] == 1
+          print("SANEADOR_OK", quitados)
+          PY
+
+      - name: Compilar scripts de seguridad
+        run: |
+          python -m py_compile preparar_config_local_build.py \
+            verificar_build_sin_credenciales.py verificar_secretos_repo.py

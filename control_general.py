@@ -1080,11 +1080,47 @@ def verificar_sincronizacion_carpeta():
                   f"Verificación en {segundos:.1f} s{detalle_cuota}")
 
 
+def _quitar_sensibles_config(datos):
+    """Devuelve una copia de la configuración sin credenciales de ningún nivel."""
+    if not isinstance(datos, dict):
+        return {}
+    copia = json.loads(json.dumps(datos))
+    try:
+        from preparar_config_local_build import quitar_campos_sensibles
+        quitar_campos_sensibles(copia)
+        return copia
+    except Exception:
+        pass
+    fragmentos = ("password", "passwd", "secret", "api_key", "apikey", "token",
+                  "clave", "credencial", "credential", "private_key", "contrasena")
+
+    def _limpiar(obj):
+        if isinstance(obj, dict):
+            for k in list(obj):
+                if any(f in str(k).lower() for f in fragmentos):
+                    obj.pop(k, None)
+                else:
+                    _limpiar(obj[k])
+        elif isinstance(obj, list):
+            for item in obj:
+                _limpiar(item)
+
+    _limpiar(copia)
+    return copia
+
+
 def crear_contexto_ssl_seguro():
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    return ctx
+    """Contexto HTTPS con verificación de certificados.
+
+    Antes desactivaba check_hostname y la verificación TLS, exponiendo el
+    token de la API de RUC (y la consulta de actualizaciones) a un ataque de
+    intermediario.
+    """
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        return ssl.create_default_context()
 
 def cargar_configuracion_general():
     config = {
@@ -1133,6 +1169,14 @@ def cargar_configuracion_general():
             res = cursor.fetchone()
             if res and res[0]:
                 config_nube = res[0]
+                if isinstance(config_nube, str):
+                    try:
+                        config_nube = json.loads(config_nube)
+                    except Exception:
+                        config_nube = {}
+                # 🔒 La configuración compartida en la nube no debe contener
+                #    credenciales: se ignoran aunque hayan quedado guardadas.
+                config_nube = _quitar_sensibles_config(config_nube)
                 impresora_local = config.get("impresora", "")
                 ruta_drive_local = config.get("ruta_drive", "")
                 rclone_remote_local = config.get("rclone_remote", "gdrive:")
@@ -1410,16 +1454,11 @@ def inicializar_seguridad_db():
             
             cursor.execute("SELECT COUNT(*) FROM usuarios")
             if cursor.fetchone()[0] == 0:
-                todos_permisos = json.dumps({k: True for k in (
-                    "clientes", "cotizaciones", "planos", "pautas", "ordenes_cliente", "cronograma", "ordenes", "proveedores",
-                    "inventario", "locaciones", "bandeja", "ventas", "compras", "bancos",
-                    "libro_diario", "libro_mayor",
-                    "impuestos", "dashboard", "configuracion", "usuarios", "bitacora", "solicitud_proveedor")})
-                cursor.execute(
-                    "INSERT INTO usuarios (usuario, clave, clave_hash, rol, permisos) VALUES (%s, NULL, %s, %s, %s)",
-                    ("alfred", hash_password("admin123"), "Super Administrador", todos_permisos)
-                )
-                conn.commit()
+                # 🔒 No se crea un usuario con contraseña conocida incrustada en
+                #    el código. Los usuarios se crean desde el servidor/API con
+                #    una clave fuerte.
+                print("AVISO: no hay usuarios registrados. Cree uno con el "
+                      "procedimiento seguro del servidor (API).")
                 
             cursor.execute("""
             CREATE TABLE IF NOT EXISTS bitacora_auditoria (
@@ -1427,6 +1466,34 @@ def inicializar_seguridad_db():
                 usuario VARCHAR(100), modulo VARCHAR(100), accion TEXT
             )
             """)
+            # 🔒 Limpieza de credenciales que hayan quedado guardadas en la
+            #    configuración compartida en la nube. No se guardan en disco
+            #    local ni se imprimen sus valores.
+            try:
+                cursor.execute("SELECT data FROM configuracion_sistema WHERE id = 1")
+                _fila_cfg = cursor.fetchone()
+                if _fila_cfg and _fila_cfg[0] is not None:
+                    _datos_cfg = _fila_cfg[0]
+                    if isinstance(_datos_cfg, str):
+                        try:
+                            _datos_cfg = json.loads(_datos_cfg)
+                        except Exception:
+                            _datos_cfg = None
+                    if isinstance(_datos_cfg, dict):
+                        _limpios = _quitar_sensibles_config(_datos_cfg)
+                        if _limpios != _datos_cfg:
+                            cursor.execute(
+                                "UPDATE configuracion_sistema SET data = %s, "
+                                "actualizado_el = CURRENT_TIMESTAMP WHERE id = 1",
+                                (json.dumps(_limpios, ensure_ascii=False),))
+                            print("Seguridad: se quitaron credenciales de la "
+                                  "configuración compartida.")
+            except Exception as _e_cfg:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                print("Aviso - limpieza de configuracion en la nube:", _e_cfg)
             conn.commit()
             _SCHEMA_SEGURIDAD_OK = True
         except Exception as e: print("Error inicializando seguridad:", e)
@@ -1759,19 +1826,17 @@ class ControlGeneralEventos:
                     ent_user.focus()
                 return
             except api_cliente.ErrorConexion:
-                self._aviso_login(
-                    "info",
-                    "📡 MODO LECTURA OFFLINE ACTIVADO",
-                    "Sin conexión a Internet.\n\nIniciando en MODO LECTURA:\n"
-                    "• Podrás revisar clientes, cotizaciones y eventos.\n"
-                    "• No se permitirán modificaciones hasta reconectarte.")
-                self.usuario_activo = user if user else "Invitado"
-                self.rol_activo = "Invitado Offline"
-                self.permisos_activos = {"clientes": True, "cotizaciones": True, "cronograma": True}
-                if hasattr(cache_sistema, "cargar_copia_local"): cache_sistema.cargar_copia_local()
-                cache_sistema.modo_lectura = True
-                self.v_login.destroy()
-                self.construir_dashboard_spa()
+                # 🔒 Sin conexión no se puede validar la identidad: no se entra.
+                #    Antes se abría un "modo lectura offline" con cualquier
+                #    usuario y clave, saltándose el inicio de sesión.
+                mensaje = ("Sin conexión con el servidor.\nNo se puede iniciar "
+                           "sesión sin Internet. Verifica tu conexión e inténtalo "
+                           "de nuevo.")
+                try:
+                    self.lbl_aviso_login.configure(text=mensaje)
+                except Exception:
+                    self._aviso_login("error", "Sin conexión", mensaje)
+                self._traer_login_al_frente()
                 return
             except Exception as e:
                 self._aviso_login("error", "Error Crítico", f"Ocurrió un problema en el sistema:\n{e}")
@@ -4720,7 +4785,9 @@ class ControlGeneralEventos:
                 with open(archivo_config, "w", encoding="utf-8") as f:
                     json.dump(nueva_config, f, indent=4)
                 
-                config_para_nube = nueva_config.copy()
+                # 🔒 Las credenciales (IA, Nubefact, SUNAT/SIRE, correo, SMS...)
+                #    nunca se guardan en la configuración compartida de la nube.
+                config_para_nube = _quitar_sensibles_config(nueva_config)
                 for clave_local in ["ruta_drive", "impresora", "ruta_logo_cotizacion", "rclone_remote",
                                     "escaner_dispositivo", "escaner_carpeta"]:
                     config_para_nube.pop(clave_local, None)
@@ -4747,6 +4814,7 @@ class ControlGeneralEventos:
                                 config_para_nube["cuentas_bancarias"] = datos_nube["cuentas_bancarias"]
                         except Exception:
                             conn.rollback()
+                        config_para_nube = _quitar_sensibles_config(config_para_nube)
                         cursor.execute("""
                         INSERT INTO configuracion_sistema (id, data, actualizado_el)
                         VALUES (1, %s, CURRENT_TIMESTAMP)

@@ -652,11 +652,10 @@ class SistemaClientes:
                 import os
                 
                 try:
-                    ctx = ssl._create_unverified_context()
-                except AttributeError:
+                    import certifi
+                    ctx = ssl.create_default_context(cafile=certifi.where())
+                except Exception:
                     ctx = ssl.create_default_context()
-                    ctx.check_hostname = False
-                    ctx.verify_mode = ssl.CERT_NONE
                 
                 token = ""
                 try:

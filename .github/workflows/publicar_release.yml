@@ -24,6 +24,24 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
+    - name: Validar entradas
+      env:
+        TAG: ${{ github.event.inputs.tag_name }}
+        RUN_WINDOWS: ${{ github.event.inputs.run_id_windows }}
+        RUN_MAC: ${{ github.event.inputs.run_id_mac }}
+      run: |
+        set -euo pipefail
+        for run_id in "$RUN_WINDOWS" "$RUN_MAC"; do
+          if ! printf '%s' "$run_id" | grep -Eq '^[0-9]+$'; then
+            echo "run_id invalido"
+            exit 1
+          fi
+        done
+        if ! printf '%s' "$TAG" | grep -Eq '^[vV][0-9]+(\.[0-9]+){1,3}(-[A-Za-z0-9.]+)?$'; then
+          echo "Tag invalido: $TAG"
+          exit 1
+        fi
+
     - name: Descargar artifact Windows
       env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

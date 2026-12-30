@@ -2750,7 +2750,10 @@ class ControlGeneralEventos:
                                 f_dt = datetime.strptime(fecha_str, "%d/%m/%Y")
                                 vencimiento = f_dt + timedelta(days=dias)
                                 neto = float(total if total else 0) - float(det if det else 0)
-                                saldo = neto - pagos_ventas.get(f_id, 0.0)
+                                saldo = round(neto - pagos_ventas.get(f_id, 0.0), 2)
+                                # 🪙 Residuo de redondeo ≤ S/ 0.01: se considera cancelado
+                                if saldo <= 0.01:
+                                    continue
                                 if saldo > 0.01 and hoy > vencimiento:
                                     ventas_vencidas += 1; deuda_ventas += saldo
                             except Exception: pass
@@ -2775,7 +2778,10 @@ class ControlGeneralEventos:
                                 imp_val = float(imp if imp else 0.0)
                                 if tipo_doc and "Recibo" in tipo_doc and "8%" in tipo_doc: neto = tot_bruto - imp_val - det_monto
                                 else: neto = tot_bruto - det_monto
-                                saldo = neto - pagos_compras.get(f_id, 0.0)
+                                saldo = round(neto - pagos_compras.get(f_id, 0.0), 2)
+                                # 🪙 Residuo de redondeo ≤ S/ 0.01: se considera cancelado
+                                if saldo <= 0.01:
+                                    continue
                                 if saldo > 0.01 and hoy > vencimiento:
                                     compras_vencidas += 1; deuda_compras += saldo
                             except Exception: pass

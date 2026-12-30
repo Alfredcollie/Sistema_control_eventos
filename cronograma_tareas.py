@@ -496,7 +496,7 @@ class CalendarioDashboard(ctk.CTkToplevel):
                                 else:
                                     neto = tot_bruto - det_monto
                                 
-                                saldo = neto - pagos_dict.get(f_id, 0.0)
+                                saldo = round(neto - pagos_dict.get(f_id, 0.0), 2)
                                 
                                 if saldo > 0.01:
                                     dias_restantes = (vencimiento.date() - hoy.date()).days

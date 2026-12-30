@@ -2789,7 +2789,9 @@ class FacturasEmitidasTab:
                     if t_doc and "Recibo" in t_doc and "8%" in t_doc: neto_fac = tot_val - impuesto_val - det_val
                     else: neto_fac = tot_val - det_val
                     pagado = pagos_por_factura.get(id_fac, 0.0)
-                    saldo = max(0.0, neto_fac - (float(pagado) if pagado else 0.0))
+                    saldo = round(max(0.0, neto_fac - (float(pagado) if pagado else 0.0)), 2)
+                    if saldo <= 0.01:
+                        saldo = 0.0
                     deuda_actual += saldo
                 deuda_proyectada = deuda_actual + neto_nuevo
                 if deuda_proyectada > limite_credito:
@@ -3815,10 +3817,15 @@ class FacturasEmitidasTab:
                             if t_doc and "Recibo" in t_doc and "8%" in t_doc: neto_fac = tot_val - impuesto_val - det_val
                             else: neto_fac = tot_val - det_val
                             pagado = pagos_por_factura.get(f_id, 0.0)
-                            saldo = max(0.0, neto_fac - (float(pagado) if pagado else 0.0)); deuda_actual += saldo
+                            saldo = round(max(0.0, neto_fac - (float(pagado) if pagado else 0.0)), 2)
+                            if saldo <= 0.01:
+                                saldo = 0.0
+                            deuda_actual += saldo
                         c2.execute("SELECT SUM(monto_pagado + COALESCE(impuestos_deducibles, 0)) FROM pagos_clientes WHERE id_factura = %s", (id_doc,))
                         pag_esta = c2.fetchone()[0]
-                        saldo_nuevo_esta = max(0.0, neto_nuevo - (float(pag_esta) if pag_esta else 0.0))
+                        saldo_nuevo_esta = round(max(0.0, neto_nuevo - (float(pag_esta) if pag_esta else 0.0)), 2)
+                        if saldo_nuevo_esta <= 0.01:
+                            saldo_nuevo_esta = 0.0
                         deuda_proyectada = deuda_actual + saldo_nuevo_esta
                         if deuda_proyectada > limite_credito:
                             msg = f"⚠️ LÍMITE EXCEDIDO\nAl modificar esta factura, se excede el límite del cliente.\nLímite Asignado: {formatear_moneda(limite_credito)}\nDeuda de otras Facturas: {formatear_moneda(deuda_actual)}\nDeuda Proyectada Total: {formatear_moneda(deuda_proyectada)}\n"
@@ -4263,7 +4270,10 @@ class CuentasPorCobrarTab:
                     neto = tot_val - imp_val - det_val
                 else:
                     neto = tot_val - det_val
-                saldo = max(0.0, neto - pagos_lookup.get(id_fac, 0.0))
+                saldo = round(max(0.0, neto - pagos_lookup.get(id_fac, 0.0)), 2)
+                # 🪙 Residuo de redondeo ≤ S/ 0.01: se considera cancelado
+                if saldo <= 0.01:
+                    saldo = 0.0
                 if not incluir_cobradas and saldo <= 0.01:
                     continue
                 vencimiento = fecha_vencimiento(fecha, dias_cred)
@@ -5055,7 +5065,10 @@ class CuentasPorCobrarTab:
                 res_pago = pagos_por_factura.get(id_factura)
                 cobrado_res, cant_archivos = (res_pago[1], res_pago[2]) if res_pago else (None, 0)
                 monto_cobrado = float(cobrado_res) if cobrado_res else 0.0
-                saldo_pendiente = max(0.0, neto_facturado - monto_cobrado)
+                saldo_pendiente = round(max(0.0, neto_facturado - monto_cobrado), 2)
+                # 🪙 Residuo de redondeo ≤ S/ 0.01: se muestra como saldo 0.00
+                if saldo_pendiente <= 0.01:
+                    saldo_pendiente = 0.0
                 txt_adjuntos = f"📁 {cant_archivos} archivo(s)" if cant_archivos > 0 else "❌ Sin adjuntos"
                 row_vals = (contador, id_factura, fecha, nro_doc if nro_doc else "S/N", cliente if cliente else "Cliente Sin Nombre", concepto, evento, formatear_moneda(sub_val), formatear_moneda(imp_val), formatear_moneda(det_monto_val), formatear_moneda(neto_facturado), formatear_moneda(monto_cobrado), formatear_moneda(saldo_pendiente), txt_adjuntos)
                 # 🎨 Color de la fila según el vencimiento del crédito:
@@ -6045,7 +6058,10 @@ class CuentasPorCobrarTab:
                         neto = tot_val - det_val
 
                     cobrado = cobros_dict.get(id_fac, 0.0)
-                    saldo = max(0.0, neto - cobrado)
+                    saldo = round(max(0.0, neto - cobrado), 2)
+                    # 🪙 Residuo de redondeo ≤ S/ 0.01: se considera cancelado
+                    if saldo <= 0.01:
+                        saldo = 0.0
 
                     tot_cobrado += cobrado
                     tot_deuda += saldo

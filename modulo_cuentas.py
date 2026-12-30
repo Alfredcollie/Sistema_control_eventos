@@ -265,7 +265,7 @@ class ModuloCuentasApp(ctk.CTkFrame):
             if not cobrar:
                 neto += delivery
             saldo = round(max(0.0, neto - pagado), 2)
-            if saldo <= 0.009:
+            if saldo <= 0.01:
                 continue
             fecha_dt = _parse_fecha(fecha)
             dias_credito = _dias_credito(dias_credito)

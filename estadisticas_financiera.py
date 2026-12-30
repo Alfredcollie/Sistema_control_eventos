@@ -600,7 +600,7 @@ class EstadisticasFinancieraApp:
                             if fecha_en_periodo(str(fecha_pago)):
                                 cobrado_periodo += m
 
-                    saldo_pendiente = neto_venta - pagado_factura_global
+                    saldo_pendiente = round(neto_venta - pagado_factura_global, 2)
                     if saldo_pendiente > 0.01:
                         por_cobrar_global += saldo_pendiente
 
@@ -643,7 +643,7 @@ class EstadisticasFinancieraApp:
                             if fecha_en_periodo(str(fecha_pago)):
                                 pagado_periodo += m
 
-                    saldo_pendiente = neto_compra - pagado_factura_global
+                    saldo_pendiente = round(neto_compra - pagado_factura_global, 2)
                     if saldo_pendiente > 0.01:
                         por_pagar_global += saldo_pendiente
 
